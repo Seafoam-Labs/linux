@@ -1102,7 +1102,7 @@ int amdgpu_vm_update_pdes(struct amdgpu_device *adev,
 	struct amdgpu_vm_bo_base *entry, *tmp;
 	struct dma_fence_chain *chain;
 	bool flush_tlb_needed = false;
-	int r, idx;
+	int r, ret, idx;
 
 	amdgpu_vm_assert_locked(vm);
 
@@ -1140,14 +1140,16 @@ int amdgpu_vm_update_pdes(struct amdgpu_device *adev,
 
 		r = amdgpu_vm_pde_update(&params, entry);
 		if (r)
-			goto error;
+			break;
 	}
 
 	params.needs_flush = flush_tlb_needed;
-	r = amdgpu_vm_commit_update(&params, &vm->last_update, &chain);
+	ret = amdgpu_vm_commit_update(&params, &vm->last_update, &chain);
+	if (!r)
+		r = ret;
+
 	if (r)
 		goto error;
-
 
 	list_for_each_entry_safe(entry, tmp, &vm->kernel.needs_update,
 				 vm_status)
@@ -1197,7 +1199,7 @@ int amdgpu_vm_update_range(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 	struct dma_fence_chain *chain;
 	struct amdgpu_vm_update_params params;
 	struct amdgpu_res_cursor cursor;
-	int r, idx;
+	int r, ret, idx;
 
 	if (!drm_dev_enter(adev_to_drm(adev), &idx))
 		return -ENODEV;
@@ -1296,14 +1298,17 @@ int amdgpu_vm_update_range(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 		tmp = start + num_entries;
 		r = amdgpu_vm_ptes_update(&params, start, tmp, addr, flags);
 		if (r)
-			goto error_free;
+			break;
 
 		amdgpu_res_next(&cursor, num_entries * AMDGPU_GPU_PAGE_SIZE);
 		start = tmp;
 	}
 
-	r = amdgpu_vm_commit_update(&params, fence, &chain);
-	if (r)
+	/* Publish any queued prefix, including when a later range failed. */
+	ret = amdgpu_vm_commit_update(&params, fence, &chain);
+	if (!r)
+		r = ret;
+	if (ret)
 		goto error_free;
 
 	amdgpu_vm_pt_free_list(adev, &params);
