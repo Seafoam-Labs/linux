@@ -1804,10 +1804,12 @@ static void amdgpu_vm_prt_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
 }
 
 /**
- * amdgpu_vm_clear_freed - clear freed BOs in the PT
+ * amdgpu_vm_clear_freed_list - clear retired mappings in the PT
  *
  * @adev: amdgpu_device pointer
  * @vm: requested vm
+ * @freed: retired mappings to clear; unfinished records remain on this list
+ * @mode: reservation dependencies required for these retirements
  * @fence: optional fence for successful clear operations, including when
  *         a later clear fails
  *
@@ -1818,9 +1820,9 @@ static void amdgpu_vm_prt_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
  * 0 for success.
  *
  */
-int amdgpu_vm_clear_freed(struct amdgpu_device *adev,
-			  struct amdgpu_vm *vm,
-			  struct dma_fence **fence)
+int amdgpu_vm_clear_freed_list(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+			     struct list_head *freed, enum amdgpu_sync_mode mode,
+			     struct dma_fence **fence)
 {
 	struct amdgpu_bo_va_mapping *mapping, *tmp;
 	struct amdgpu_vm_update_batch batch;
@@ -1830,16 +1832,12 @@ int amdgpu_vm_clear_freed(struct amdgpu_device *adev,
 	bool batching = !vm->use_cpu_for_update;
 	int r, ret;
 
-	if (list_empty(&vm->freed))
+	if (list_empty(freed))
 		return 0;
 
-	/*
-	 * Implicitly sync to command submissions in the same VM before
-	 * unmapping.
-	 */
 	amdgpu_sync_create(&sync);
 	r = amdgpu_sync_resv(adev, &sync, vm->root.bo->tbo.base.resv,
-			     AMDGPU_SYNC_EQ_OWNER, vm);
+			     mode, vm);
 	if (r)
 		goto error_free;
 
@@ -1850,7 +1848,7 @@ int amdgpu_vm_clear_freed(struct amdgpu_device *adev,
 			goto error_free;
 	}
 
-	list_for_each_entry_safe(mapping, tmp, &vm->freed, list) {
+	list_for_each_entry_safe(mapping, tmp, freed, list) {
 		if (batching)
 			r = amdgpu_vm_update_pages(&batch.params, mapping->start,
 					   mapping->last, 0, 0, 0, NULL, NULL);
@@ -1871,7 +1869,7 @@ int amdgpu_vm_clear_freed(struct amdgpu_device *adev,
 	if (batching) {
 		ret = amdgpu_vm_update_end(&batch, &f);
 		if (ret) {
-			list_splice_init(&cleared, &vm->freed);
+			list_splice_init(&cleared, freed);
 		} else {
 			list_for_each_entry_safe(mapping, tmp, &cleared, list) {
 				list_del(&mapping->list);
@@ -1894,6 +1892,13 @@ error_free:
 	amdgpu_sync_free(&sync);
 	return r;
 
+}
+
+int amdgpu_vm_clear_freed(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+			  struct dma_fence **fence)
+{
+	return amdgpu_vm_clear_freed_list(adev, vm, &vm->freed,
+					AMDGPU_SYNC_EQ_OWNER, fence);
 }
 
 /**
@@ -2083,6 +2088,7 @@ static void amdgpu_vm_bo_insert_map(struct amdgpu_device *adev,
 	struct amdgpu_vm *vm = bo_va->base.vm;
 
 	mapping->bo_va = bo_va;
+	mapping->clear_on_unmap = false;
 	list_add(&mapping->list, &bo_va->invalids);
 	amdgpu_vm_it_insert(mapping, &vm->va);
 
@@ -2294,7 +2300,7 @@ int amdgpu_vm_bo_unmap(struct amdgpu_device *adev,
 	mapping->bo_va = NULL;
 	trace_amdgpu_vm_bo_unmap(bo_va, mapping);
 
-	if (valid)
+	if (valid || mapping->clear_on_unmap)
 		list_add(&mapping->list, &vm->freed);
 	else
 		amdgpu_vm_free_mapping(adev, vm, mapping,
@@ -2312,6 +2318,8 @@ int amdgpu_vm_bo_unmap(struct amdgpu_device *adev,
  * @size: size of the range
  * @before: prepared record for the surviving prefix
  * @after: prepared record for the surviving suffix
+ * @freed: destination for mappings requiring GPU retirement
+ * @explicit_sync: optional batch eligibility; cleared for unsupported backing
  *
  * Remove all mappings in a range, split them as appropriate.
  *
@@ -2320,9 +2328,11 @@ int amdgpu_vm_bo_unmap(struct amdgpu_device *adev,
 static void amdgpu_vm_bo_clear_mappings_prealloc(struct amdgpu_device *adev,
 				struct amdgpu_vm *vm, uint64_t saddr, uint64_t size,
 				struct amdgpu_bo_va_mapping *before,
-				struct amdgpu_bo_va_mapping *after)
+				struct amdgpu_bo_va_mapping *after,
+				struct list_head *freed, bool *explicit_sync)
 {
 	struct amdgpu_bo_va_mapping *tmp, *next;
+	bool range_only = explicit_sync && *explicit_sync;
 	LIST_HEAD(removed);
 	uint64_t eaddr;
 
@@ -2342,6 +2352,7 @@ static void amdgpu_vm_bo_clear_mappings_prealloc(struct amdgpu_device *adev,
 			before->offset = tmp->offset;
 			before->flags = tmp->flags;
 			before->bo_va = tmp->bo_va;
+			before->clear_on_unmap = range_only;
 			list_add(&before->list, &tmp->bo_va->invalids);
 		}
 
@@ -2353,6 +2364,7 @@ static void amdgpu_vm_bo_clear_mappings_prealloc(struct amdgpu_device *adev,
 			after->offset += (after->start - tmp->start) << AMDGPU_GPU_PAGE_SHIFT;
 			after->flags = tmp->flags;
 			after->bo_va = tmp->bo_va;
+			after->clear_on_unmap = range_only;
 			list_add(&after->list, &tmp->bo_va->invalids);
 		}
 
@@ -2366,8 +2378,24 @@ static void amdgpu_vm_bo_clear_mappings_prealloc(struct amdgpu_device *adev,
 	list_for_each_entry_safe(tmp, next, &removed, list) {
 		amdgpu_vm_it_remove(tmp, &vm->va);
 		list_del(&tmp->list);
+
+		/* Explicit batches synchronize only the requested range. */
+		if (range_only) {
+			tmp->start = max(tmp->start, saddr);
+			tmp->last = min(tmp->last, eaddr);
+		}
+
+		if (explicit_sync && *explicit_sync) {
+			struct amdgpu_bo *bo = tmp->bo_va->base.bo;
+
+			if (bo ? (!amdgpu_vm_is_bo_always_valid(vm, bo) ||
+				  drm_gem_is_imported(&bo->tbo.base) ||
+				  amdgpu_ttm_tt_get_usermm(bo->tbo.ttm)) :
+				 !(tmp->flags & AMDGPU_VM_PAGE_PRT))
+				*explicit_sync = false;
+		}
 		tmp->bo_va = NULL;
-		list_add(&tmp->list, &vm->freed);
+		list_add(&tmp->list, freed);
 		trace_amdgpu_vm_bo_unmap(NULL, tmp);
 	}
 
@@ -2418,19 +2446,21 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
 		kfree(before);
 		return -ENOMEM;
 	}
-	amdgpu_vm_bo_clear_mappings_prealloc(adev, vm, saddr, size, before, after);
+	amdgpu_vm_bo_clear_mappings_prealloc(adev, vm, saddr, size, before, after,
+					   &vm->freed, NULL);
 	return 0;
 }
 
 /* Parameters are validated and all three records allocated before mutation. */
 void amdgpu_vm_bo_replace_map_prealloc(struct amdgpu_device *adev,
 		struct amdgpu_bo_va *bo_va, uint64_t saddr, uint64_t offset,
-		uint64_t size, uint32_t flags, struct amdgpu_bo_va_mapping **maps)
+		uint64_t size, uint32_t flags, struct amdgpu_bo_va_mapping **maps,
+		struct list_head *freed, bool *explicit_sync)
 {
 	struct amdgpu_bo_va_mapping *mapping = maps[0];
 
 	amdgpu_vm_bo_clear_mappings_prealloc(adev, bo_va->base.vm, saddr, size,
-					   maps[1], maps[2]);
+					   maps[1], maps[2], freed, explicit_sync);
 	mapping->start = saddr / AMDGPU_GPU_PAGE_SIZE;
 	mapping->last = mapping->start + (size - 1) / AMDGPU_GPU_PAGE_SIZE;
 	mapping->offset = offset;
@@ -2538,18 +2568,22 @@ void amdgpu_vm_bo_del(struct amdgpu_device *adev,
 	list_del(&bo_va->base.vm_status);
 	spin_unlock(&vm->individual_lock);
 
+	list_for_each_entry_safe(mapping, next, &bo_va->invalids, list) {
+		if (mapping->clear_on_unmap) {
+			list_move(&mapping->list, &bo_va->valids);
+			continue;
+		}
+		list_del(&mapping->list);
+		amdgpu_vm_it_remove(mapping, &vm->va);
+		amdgpu_vm_free_mapping(adev, vm, mapping,
+				       bo_va->last_pt_update);
+	}
 	list_for_each_entry_safe(mapping, next, &bo_va->valids, list) {
 		list_del(&mapping->list);
 		amdgpu_vm_it_remove(mapping, &vm->va);
 		mapping->bo_va = NULL;
 		trace_amdgpu_vm_bo_unmap(bo_va, mapping);
 		list_add(&mapping->list, &vm->freed);
-	}
-	list_for_each_entry_safe(mapping, next, &bo_va->invalids, list) {
-		list_del(&mapping->list);
-		amdgpu_vm_it_remove(mapping, &vm->va);
-		amdgpu_vm_free_mapping(adev, vm, mapping,
-				       bo_va->last_pt_update);
 	}
 
 	dma_fence_put(bo_va->last_pt_update);
