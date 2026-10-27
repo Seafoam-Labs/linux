@@ -70,6 +70,8 @@ struct amdgpu_bo_va_mapping {
 	uint64_t			__subtree_last;
 	uint64_t			offset;
 	uint32_t			flags;
+	/* A split on the invalids list may still have live PTEs. */
+	bool				clear_on_unmap;
 };
 
 /* User space allocated BO in a VM */
