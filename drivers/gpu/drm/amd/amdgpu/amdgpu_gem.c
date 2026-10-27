@@ -1079,11 +1079,13 @@ int amdgpu_gem_va_batch_ioctl(struct drm_device *dev, void *data,
 	struct amdgpu_bo_va *bo_va;
 	struct drm_exec exec;
 	DEFINE_XARRAY(bos);
+	LIST_HEAD(freed);
+	bool explicit_sync = args->flags & AMDGPU_GEM_VA_BATCH_WAIT_COMPLETE;
 	u64 end, vm_size = adev->vm_manager.max_pfn * AMDGPU_GPU_PAGE_SIZE;
 	u32 i, j;
 	int r;
 
-	if (args->flags ||
+	if ((args->flags & ~AMDGPU_GEM_VA_BATCH_WAIT_COMPLETE) ||
 	    args->reserved[0] || args->reserved[1] ||
 	    !args->count || args->count > AMDGPU_GEM_VA_BATCH_MAX_OPS)
 		return -EINVAL;
@@ -1178,7 +1180,10 @@ int amdgpu_gem_va_batch_ioctl(struct drm_device *dev, void *data,
 	for (i = 0; i < args->count; ++i)
 		amdgpu_vm_bo_replace_map_prealloc(adev, entries[i].bo_va,
 			ops[i].va_address, ops[i].offset_in_bo, ops[i].map_size,
-			ops[i].flags, entries[i].maps);
+			ops[i].flags, entries[i].maps, &freed,
+			explicit_sync ? &explicit_sync : NULL);
+	if (!explicit_sync)
+		list_splice_init(&freed, &vm->freed);
 
 	/* Like GEM_VA, leave updates pending until CS validates the VM. */
 	if (!amdgpu_vm_ready(vm)) {
@@ -1188,6 +1193,9 @@ int amdgpu_gem_va_batch_ioctl(struct drm_device *dev, void *data,
 
 	/* Reuse existing batching, reservation dependencies and invalidation. */
 	r = amdgpu_vm_clear_freed(adev, vm, &vm->last_update);
+	if (!r && explicit_sync)
+		r = amdgpu_vm_clear_freed_list(adev, vm, &freed,
+					       AMDGPU_SYNC_EXPLICIT, &vm->last_update);
 	if (!r)
 		r = amdgpu_vm_bo_update_batch(adev, vm, &bos);
 	if (!r)
@@ -1198,6 +1206,8 @@ int amdgpu_gem_va_batch_ioctl(struct drm_device *dev, void *data,
 				    "Deferred batch page-table update after error %d\n", r);
 	r = 0;
 unlock:
+	/* Deferred or failed retirements resume on the conservative path. */
+	list_splice_init(&freed, &vm->freed);
 	drm_exec_fini(&exec);
 out:
 	xa_destroy(&bos);
