@@ -1040,11 +1040,11 @@ amdgpu_vm_tlb_flush(struct amdgpu_vm_update_params *params,
 {
 	struct amdgpu_vm *vm = params->vm;
 	struct dma_fence *prev;
+	u64 seq = atomic64_inc_return(&vm->tlb_seq);
 
-	++vm->tlb_seq;
 	prev = rcu_dereference_protected(vm->last_seq_flush,
 					 lockdep_is_held(&vm->eviction_lock));
-	dma_fence_chain_init(chain, prev, dma_fence_get(fence), vm->tlb_seq);
+	dma_fence_chain_init(chain, prev, dma_fence_get(fence), seq);
 	rcu_assign_pointer(vm->last_seq_flush, dma_fence_get(&chain->base));
 
 	/* Unlink chain nodes which have already signaled and drop initial ref */
