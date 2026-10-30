@@ -44,6 +44,14 @@ static inline struct amdgpu_userq_fence *to_amdgpu_userq_fence(struct dma_fence 
 	return container_of(f, struct amdgpu_userq_fence, base);
 }
 
+static bool amdgpu_userq_fence_is_same_device(struct amdgpu_device *adev,
+					      struct dma_fence *f)
+{
+	struct amdgpu_userq_fence *fence = to_amdgpu_userq_fence(f);
+
+	return fence && fence->fence_drv->adev == adev;
+}
+
 static u64 amdgpu_userq_fence_read(struct amdgpu_userq_fence_driver *fence_drv)
 {
 	return le64_to_cpu(*fence_drv->cpu_addr);
@@ -750,11 +758,22 @@ error_unlock:
 static int
 amdgpu_userq_wait_add_fence(struct drm_amdgpu_userq_wait *wait_info,
 			    struct dma_fence **fences, unsigned int *num_fences,
-			    struct dma_fence *fence)
+			    struct dma_fence *fence, bool propagate_error)
 {
+	int r;
+
+	r = propagate_error ? dma_fence_get_status(fence) : 0;
+	if (r < 0)
+		return r;
+
 	/* As fallback shouldn't userspace allocate enough space */
-	if (*num_fences >= wait_info->num_fences)
-		return dma_fence_wait(fence, true);
+	if (*num_fences >= wait_info->num_fences) {
+		r = dma_fence_wait(fence, true);
+		if (r)
+			return r;
+		r = propagate_error ? dma_fence_get_status(fence) : 0;
+		return r < 0 ? r : 0;
+	}
 
 	fences[(*num_fences)++] = dma_fence_get(fence);
 	return 0;
@@ -776,7 +795,7 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 	struct dma_fence **fences, *fence, *f;
 	struct dma_fence_unwrap iter;
 	int num_points, num_syncobj;
-	unsigned int num_fences = 0;
+	unsigned int num_fences = 0, num_explicit_fences;
 	struct drm_exec exec;
 	int i, cnt, r;
 
@@ -804,7 +823,7 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 
 		dma_fence_unwrap_for_each(f, &iter, fence) {
 			r = amdgpu_userq_wait_add_fence(wait_info, fences,
-							&num_fences, f);
+							&num_fences, f, true);
 			if (r) {
 				dma_fence_put(iter.chain);
 				dma_fence_put(fence);
@@ -827,12 +846,15 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 			goto free_fences;
 
 		r = amdgpu_userq_wait_add_fence(wait_info, fences,
-						&num_fences, fence);
+						&num_fences, fence, true);
 		dma_fence_put(fence);
 		if (r)
 			goto free_fences;
 
 	}
+
+	/* Keep explicit dependencies separate from implicit reservation fences. */
+	num_explicit_fences = num_fences;
 
 	/* Lock all the GEM objects */
 	num_read_bo_handles = wait_info->num_bo_read_handles;
@@ -865,7 +887,7 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 				continue;
 
 			r = amdgpu_userq_wait_add_fence(wait_info, fences,
-							&num_fences, fence);
+							&num_fences, fence, false);
 			if (r)
 				goto error_unlock;
 		}
@@ -882,13 +904,33 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 				continue;
 
 			r = amdgpu_userq_wait_add_fence(wait_info, fences,
-							&num_fences, fence);
+							&num_fences, fence, false);
 			if (r)
 				goto error_unlock;
 		}
 	}
 
 	drm_exec_fini(&exec);
+
+	/* Preserve explicit errors before deduplication drops older fences. */
+	for (i = 0; i < num_fences; i++) {
+		if (i < num_explicit_fences) {
+			r = dma_fence_get_status(fences[i]);
+			if (r < 0)
+				goto free_fences;
+		}
+		/* The wait queue's VM maps only its own device's seq64 BO. */
+		if (!amdgpu_userq_fence_is_same_device(userq_mgr->adev, fences[i])) {
+			r = dma_fence_wait(fences[i], true);
+			if (r)
+				goto free_fences;
+			if (i < num_explicit_fences) {
+				r = dma_fence_get_status(fences[i]);
+				if (r < 0)
+					goto free_fences;
+			}
+		}
+	}
 
 	/*
 	 * Keep only the latest fences to reduce the number of values
@@ -907,16 +949,10 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 		struct amdgpu_userq_fence *userq_fence;
 		u32 index;
 
-		userq_fence = to_amdgpu_userq_fence(fences[i]);
-		/* The wait queue's VM maps only its own device's seq64 BO. */
-		if (!userq_fence || userq_fence->fence_drv->adev != userq_mgr->adev) {
-			r = dma_fence_wait(fences[i], true);
-			if (r)
-				goto put_waitq;
-
+		if (!amdgpu_userq_fence_is_same_device(userq_mgr->adev, fences[i]))
 			continue;
-		}
 
+		userq_fence = to_amdgpu_userq_fence(fences[i]);
 		fence_drv = userq_fence->fence_drv;
 		/*
 		 * We need to make sure the user queue release their reference
