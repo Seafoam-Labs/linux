@@ -1121,7 +1121,7 @@ bool amdgpu_gem_va_batch_supported(struct amdgpu_device *adev,
 {
 	return !adev->debug_vm && !vm->use_cpu_for_update &&
 		!vm->is_compute_context &&
-		(timeline || (!vm->need_tlb_fence &&
+		(timeline || (!READ_ONCE(vm->need_tlb_fence) &&
 			      !amdgpu_userq_enabled(adev_to_drm(adev))));
 }
 
