@@ -1553,8 +1553,13 @@ static void amdgpu_vm_free_mapping(struct amdgpu_device *adev,
 				   struct amdgpu_bo_va_mapping *mapping,
 				   struct dma_fence *fence)
 {
-	if (mapping->flags & AMDGPU_VM_PAGE_PRT)
+	if (mapping->flags & AMDGPU_VM_PAGE_PRT) {
+		if (vm->need_tlb_fence) {
+			amdgpu_vm_prt_get(adev);
+			amdgpu_vm_add_prt_cb(adev, vm->last_tlb_inv);
+		}
 		amdgpu_vm_add_prt_cb(adev, fence);
+	}
 	kfree(mapping);
 }
 
@@ -2812,7 +2817,6 @@ void amdgpu_vm_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
 	dma_fence_lock_irqsave(vm->last_seq_flush, flags);
 	dma_fence_unlock_irqrestore(vm->last_seq_flush, flags);
 	dma_fence_put(vm->last_seq_flush);
-	dma_fence_put(vm->last_tlb_inv);
 
 	list_for_each_entry_safe(mapping, tmp, &vm->freed, list) {
 		if (mapping->flags & AMDGPU_VM_PAGE_PRT && prt_fini_needed) {
@@ -2844,6 +2848,7 @@ void amdgpu_vm_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
 	}
 
 	dma_fence_put(vm->last_update);
+	dma_fence_put(vm->last_tlb_inv);
 
 	for (i = 0; i < AMDGPU_MAX_VMHUBS; i++) {
 		amdgpu_vmid_free_reserved(adev, vm, i);
