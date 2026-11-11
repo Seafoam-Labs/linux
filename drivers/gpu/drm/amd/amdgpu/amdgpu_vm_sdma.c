@@ -128,13 +128,14 @@ static int amdgpu_vm_sdma_commit(struct amdgpu_vm_update_params *p,
 				   DMA_RESV_USAGE_BOOKKEEP);
 	}
 
-	if (fence && !p->immediate) {
+	if (fence && (!p->immediate || p->needs_flush)) {
 		/*
 		 * Most hw generations now have a separate queue for page table
 		 * updates, but when the queue is shared with userspace we need
 		 * the extra CPU round trip to correctly flush the TLB.
 		 */
-		set_bit(DRM_SCHED_FENCE_DONT_PIPELINE, &f->flags);
+		if (!p->immediate)
+			set_bit(DRM_SCHED_FENCE_DONT_PIPELINE, &f->flags);
 		swap(*fence, f);
 	}
 	dma_fence_put(f);
