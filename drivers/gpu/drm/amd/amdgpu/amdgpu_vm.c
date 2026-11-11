@@ -1058,6 +1058,31 @@ amdgpu_vm_tlb_flush(struct amdgpu_vm_update_params *params,
 	}
 }
 
+static int amdgpu_vm_commit_update(struct amdgpu_vm_update_params *params,
+				   struct dma_fence **fence,
+				   struct dma_fence_chain **chain)
+{
+	struct amdgpu_vm *vm = params->vm;
+	struct dma_fence *update = NULL;
+	int r;
+
+	if (!params->needs_flush)
+		return vm->update_funcs->commit(params, fence);
+
+	/* Track this update even when the caller does not request a fence. */
+	r = vm->update_funcs->commit(params, &update);
+	if (update) {
+		if (fence && (!params->immediate || vm->use_cpu_for_update)) {
+			dma_fence_put(*fence);
+			*fence = dma_fence_get(update);
+		}
+		amdgpu_vm_tlb_flush(params, *chain, update);
+		*chain = NULL;
+		dma_fence_put(update);
+	}
+	return r;
+}
+
 /**
  * amdgpu_vm_update_pdes - make sure that all directories are valid
  *
@@ -1118,14 +1143,11 @@ int amdgpu_vm_update_pdes(struct amdgpu_device *adev,
 			goto error;
 	}
 
-	r = vm->update_funcs->commit(&params, &vm->last_update);
+	params.needs_flush = flush_tlb_needed;
+	r = amdgpu_vm_commit_update(&params, &vm->last_update, &chain);
 	if (r)
 		goto error;
 
-	if (flush_tlb_needed) {
-		amdgpu_vm_tlb_flush(&params, chain, vm->last_update);
-		chain = NULL;
-	}
 
 	list_for_each_entry_safe(entry, tmp, &vm->kernel.needs_update,
 				 vm_status)
@@ -1280,14 +1302,9 @@ int amdgpu_vm_update_range(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 		start = tmp;
 	}
 
-	r = vm->update_funcs->commit(&params, fence);
+	r = amdgpu_vm_commit_update(&params, fence, &chain);
 	if (r)
 		goto error_free;
-
-	if (params.needs_flush) {
-		amdgpu_vm_tlb_flush(&params, chain, *fence);
-		chain = NULL;
-	}
 
 	amdgpu_vm_pt_free_list(adev, &params);
 
