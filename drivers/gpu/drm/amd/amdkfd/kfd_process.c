@@ -1175,12 +1175,17 @@ static void kfd_process_free_outstanding_kfd_bos(struct kfd_process *p)
 
 static void kfd_process_profiler_release(struct kfd_process *p, struct kfd_process_device *pdd)
 {
+	bool release = false;
+
 	mutex_lock(&pdd->dev->kfd->profiler_lock);
 	if (pdd->dev->kfd->profiler_process == p) {
-		pdd->qpd.dqm->ops.set_perfcount(pdd->qpd.dqm, 0);
 		pdd->dev->kfd->profiler_process = NULL;
+		release = true;
 	}
 	mutex_unlock(&pdd->dev->kfd->profiler_lock);
+
+	if (release)
+		pdd->qpd.dqm->ops.set_perfcount(pdd->qpd.dqm, 0);
 }
 
 /* Allocate the MES process context and, in RS64 mode, its slot together. */
