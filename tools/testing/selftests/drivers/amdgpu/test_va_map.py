@@ -79,6 +79,7 @@ struct amdgpu_bo_va { struct amdgpu_vm_bo_base base; struct list_head invalids; 
 struct amdgpu_bo_va_mapping {
     struct list_head list;
     uint64_t start, last, offset, flags;
+    bool clear_on_unmap;
     struct amdgpu_bo_va *bo_va;
 };
 struct interval_tree { unsigned count; struct amdgpu_bo_va_mapping *items[32]; };
@@ -165,7 +166,9 @@ static void map_range(unsigned owner, uint64_t start, uint64_t last, uint64_t of
     assert(!amdgpu_vm_bo_map_validate(&vm, address, size));
     struct amdgpu_bo_va_mapping *mapping = allocate(sizeof(*mapping));
     unsigned count = allocations;
+    mapping->clear_on_unmap = true;
     amdgpu_vm_bo_map_prealloc(&device, bo_va, address, offset, size, flags, mapping);
+    assert(!mapping->clear_on_unmap);
     if (bo_va->base.bo)
         assert(bo_va->base.bo->vm_priority_locked == bo_va->base.bo->always_valid);
     assert(allocations == count);
