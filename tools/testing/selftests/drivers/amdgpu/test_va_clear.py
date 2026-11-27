@@ -44,6 +44,8 @@ HARNESS = r'''
 
 #define AMDGPU_GPU_PAGE_SIZE 4096ULL
 #define AMDGPU_GPU_PAGE_SHIFT 12
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
 #define AMDGPU_VM_PAGE_PRT (1u << 4)
 #define container_of(p, t, member) ((t *)((char *)(p) - offsetof(t, member)))
 struct list_head { struct list_head *next, *prev; };
@@ -69,6 +71,7 @@ struct amdgpu_bo_va { struct amdgpu_vm_bo_base base; struct list_head invalids; 
 struct amdgpu_bo_va_mapping {
     struct list_head list;
     uint64_t start, last, offset, flags;
+    bool clear_on_unmap;
     struct amdgpu_bo_va *bo_va;
 };
 struct interval_tree { unsigned count; struct amdgpu_bo_va_mapping *items[32]; };
@@ -215,6 +218,19 @@ int main(void)
         clear_range(12, 45, &explicit_sync);
         clear_range(1, 60, NULL);
         assert(!vm.va.count);
+        cleanup();
+    }
+    /* An explicit clear preserves both endpoints until their own retirement. */
+    for (unsigned mode = 0; mode < 3; mode++) {
+        bool range_only = mode == 2;
+        setup();
+        add_mapping(0, 10, 19, 0, 2);
+        clear_range(12, 17, mode ? &range_only : NULL);
+        struct amdgpu_bo_va_mapping *old = container_of(retired.next, struct amdgpu_bo_va_mapping, list);
+        assert(old->list.next == &retired);
+        assert(old->start == (range_only ? 12u : 10u) && old->last == (range_only ? 17u : 19u));
+        assert(vm.va.count == 2);
+        assert(vm.va.items[0]->clear_on_unmap == range_only && vm.va.items[1]->clear_on_unmap == range_only);
         cleanup();
     }
     /* Ineligible retired backing must disable explicit retirement for the batch. */
