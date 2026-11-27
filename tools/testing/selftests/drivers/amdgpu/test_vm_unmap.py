@@ -25,7 +25,7 @@ ROOT, AMD = source_directory()
 
 
 def function(source, name):
-    match = re.search(r'^(?:static )?(?:inline )?(?:int|bool|void \*|struct amdgpu_userq_fence \*)\s*' + name + r'\(.*?^\}', source, re.M | re.S)
+    match = re.search(r'^(?:static )?(?:inline )?(?:int|bool|void|void \*|struct amdgpu_userq_fence \*)\s*' + name + r'\(.*?^\}', source, re.M | re.S)
     if not match:
         raise AssertionError('Missing production function ' + name)
     return match.group()
@@ -36,6 +36,7 @@ class VmUnmapTests(unittest.TestCase):
         code = '\n'.join(function((AMD / filename).read_text(), name) for filename, name in (
             ('amdgpu_gem.c', 'amdgpu_gem_va_flags_valid'),
             ('amdgpu_vm.c', 'amdgpu_vm_bo_unmap'),
+            ('amdgpu_vm.c', 'amdgpu_vm_bo_del'),
             ('amdgpu_userq_fence.c', 'to_amdgpu_userq_fence'),
             ('amdgpu_userq_fence.c', 'amdgpu_userq_fence_is_same_device'),
             ('amdgpu_sync.c', 'amdgpu_sync_get_owner'),
@@ -61,6 +62,7 @@ HARNESS = r'''
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "amdgpu_drm.h"
 
@@ -74,10 +76,15 @@ struct list_head { struct list_head *next, *prev; };
 #define list_for_each_entry(e, h, m) \
     for ((e) = container_of((h)->next, typeof(*(e)), m); &(e)->m != (h); \
          (e) = container_of((e)->m.next, typeof(*(e)), m))
+#define list_for_each_entry_safe(e, next_entry, h, m) \
+    for ((e) = container_of((h)->next, typeof(*(e)), m), \
+         (next_entry) = container_of((e)->m.next, typeof(*(e)), m); &(e)->m != (h); \
+         (e) = (next_entry), (next_entry) = container_of((e)->m.next, typeof(*(e)), m))
 static void list_add(struct list_head *n, struct list_head *h)
 { n->next = h->next; n->prev = h; h->next->prev = n; h->next = n; }
 static void list_del(struct list_head *n)
 { n->prev->next = n->next; n->next->prev = n->prev; }
+static void list_move(struct list_head *n, struct list_head *h) { list_del(n); list_add(n, h); }
 static bool list_empty(struct list_head *h) { return h->next == h; }
 static unsigned list_count(struct list_head *h)
 { unsigned count = 0; for (struct list_head *p = h->next; p != h; p = p->next) ++count; return count; }
@@ -91,20 +98,41 @@ struct amdgpu_amdkfd_fence { unsigned unused; };
 struct amdgpu_userq_fence_driver { struct amdgpu_device *adev; };
 struct amdgpu_userq_fence { struct dma_fence base; struct amdgpu_userq_fence_driver *fence_drv; };
 struct amdgpu_bo_va;
-struct amdgpu_bo_va_mapping { struct list_head list; uint64_t start; struct amdgpu_bo_va *bo_va; bool in_tree, freed; };
+struct amdgpu_bo_va_mapping { struct list_head list; uint64_t start; struct amdgpu_bo_va *bo_va; bool in_tree, freed, clear_on_unmap; };
+struct amdgpu_vm_bo_base {
+    struct amdgpu_vm *vm;
+    struct amdgpu_bo *bo;
+    struct amdgpu_vm_bo_base *next;
+    struct list_head vm_status;
+};
+struct amdgpu_bo { struct amdgpu_vm_bo_base *vm_bo; };
 struct amdgpu_vm { struct list_head freed, freed_explicit; unsigned va; };
-struct amdgpu_bo_va { struct { struct amdgpu_vm *vm; } base; struct list_head valids, invalids; bool userq_va_mapped; struct dma_fence *last_pt_update; };
+struct amdgpu_bo_va {
+    struct amdgpu_vm_bo_base base;
+    struct list_head valids, invalids;
+    bool userq_va_mapped, is_xgmi;
+    struct dma_fence *last_pt_update;
+};
+#define dma_resv_assert_held(r) ((void)0)
+#define spin_lock(l) ((void)0)
+#define spin_unlock(l) ((void)0)
+#define amdgpu_vm_is_bo_always_valid(vm, bo) false
+#define ttm_bo_set_bulk_move(t, b) ((void)0)
+#define amdgpu_vm_update_stats(b, r, n) ((void)0)
+#define amdgpu_xgmi_set_pstate(d, s) ((void)0)
+#define kfree free
 static unsigned cases, traces, removed, userq_validations, freed;
 static struct amdgpu_vm vm;
 static struct amdgpu_device device;
 static struct dma_fence previous_update;
+static void dma_fence_put(struct dma_fence *f) { assert(f == &previous_update); }
 static void amdgpu_vm_it_remove(struct amdgpu_bo_va_mapping *m, unsigned *tree)
 { assert(m->in_tree && tree == &vm.va); m->in_tree = false; ++removed; }
 static void trace_amdgpu_vm_bo_unmap(struct amdgpu_bo_va *owner, struct amdgpu_bo_va_mapping *m)
 { assert(owner && !m->bo_va && !m->in_tree); ++traces; }
 static void amdgpu_vm_free_mapping(struct amdgpu_device *dev, struct amdgpu_vm *v,
                                    struct amdgpu_bo_va_mapping *m, struct dma_fence *f)
-{ assert(v == &vm && !m->in_tree && !m->bo_va && f == &previous_update && !m->freed); m->freed = true; ++freed; }
+{ assert(v == &vm && !m->in_tree && f == &previous_update && !m->freed); m->freed = true; ++freed; }
 static void amdgpu_userq_gem_va_unmap_validate(struct amdgpu_device *dev, struct amdgpu_bo_va_mapping *m)
 { assert(m->in_tree && m->bo_va); ++userq_validations; }
 #define AMDGPU_FENCE_OWNER_UNDEFINED ((void *)1)
@@ -134,9 +162,11 @@ static void retire(void)
 {
     for (unsigned explicit_sync = 0; explicit_sync < 2; ++explicit_sync)
     for (unsigned valid = 0; valid < 2; ++valid)
+    for (unsigned split = 0; split < 2; ++split)
     for (unsigned userq = 0; userq < 2; ++userq) {
         struct amdgpu_bo_va owner = {.base.vm = &vm, .userq_va_mapped = userq, .last_pt_update = &previous_update};
-        struct amdgpu_bo_va_mapping a = {.start = 4, .bo_va = &owner, .in_tree = true};
+        bool must_clear = valid || split;
+        struct amdgpu_bo_va_mapping a = {.start = 4, .bo_va = &owner, .in_tree = true, .clear_on_unmap = split};
         struct amdgpu_bo_va_mapping b = {.start = 8, .bo_va = &owner, .in_tree = true};
         INIT_LIST_HEAD(&vm.freed); INIT_LIST_HEAD(&vm.freed_explicit);
         INIT_LIST_HEAD(&owner.valids); INIT_LIST_HEAD(&owner.invalids);
@@ -146,18 +176,48 @@ static void retire(void)
         assert(amdgpu_vm_bo_unmap(&device, &owner, 16 * AMDGPU_GPU_PAGE_SIZE, explicit_sync) == -ENOENT);
         assert(!traces && !removed && !freed);
         assert(!amdgpu_vm_bo_unmap(&device, &owner, 4 * AMDGPU_GPU_PAGE_SIZE, explicit_sync));
-        assert(!a.bo_va && !a.in_tree && a.freed == !valid);
-        assert(list_count(&vm.freed) == (valid && !explicit_sync));
-        assert(list_count(&vm.freed_explicit) == (valid && explicit_sync));
-        assert(freed == !valid && traces == 1 && removed == 1 && userq_validations == userq);
+        assert(!a.bo_va && !a.in_tree && a.freed == !must_clear);
+        assert(list_count(&vm.freed) == (must_clear && !explicit_sync));
+        assert(list_count(&vm.freed_explicit) == (must_clear && explicit_sync));
+        assert(freed == !must_clear && traces == 1 && removed == 1 && userq_validations == userq);
         assert(b.bo_va == &owner && b.in_tree && !b.freed && list_count(&owner.valids) == 1);
         /* A following legacy retirement cannot inherit an earlier opt-in. */
         assert(!amdgpu_vm_bo_unmap(&device, &owner, 8 * AMDGPU_GPU_PAGE_SIZE, false));
-        assert(list_count(&vm.freed) == 1u + (valid && !explicit_sync));
-        assert(list_count(&vm.freed_explicit) == (valid && explicit_sync));
+        assert(list_count(&vm.freed) == 1u + (must_clear && !explicit_sync));
+        assert(list_count(&vm.freed_explicit) == (must_clear && explicit_sync));
         assert(list_empty(&owner.valids) && list_empty(&owner.invalids));
         ++cases;
     }
+}
+static void close_mappings(void)
+{
+    struct amdgpu_bo bo = {0};
+    struct amdgpu_bo_va *owner = calloc(1, sizeof(*owner));
+    assert(owner);
+    bo.vm_bo = &owner->base;
+    owner->base.bo = &bo;
+    owner->base.vm = &vm;
+    owner->last_pt_update = &previous_update;
+    struct list_head status;
+    INIT_LIST_HEAD(&status);
+    list_add(&owner->base.vm_status, &status);
+    INIT_LIST_HEAD(&vm.freed); INIT_LIST_HEAD(&vm.freed_explicit);
+    INIT_LIST_HEAD(&owner->valids); INIT_LIST_HEAD(&owner->invalids);
+    struct amdgpu_bo_va_mapping valid = {.in_tree = true, .bo_va = owner};
+    struct amdgpu_bo_va_mapping split = {.in_tree = true, .bo_va = owner, .clear_on_unmap = true};
+    struct amdgpu_bo_va_mapping fresh = {.in_tree = true, .bo_va = owner};
+    list_add(&valid.list, &owner->valids);
+    list_add(&fresh.list, &owner->invalids);
+    list_add(&split.list, &owner->invalids);
+    traces = removed = freed = 0;
+
+    amdgpu_vm_bo_del(&device, owner);
+    assert(!bo.vm_bo && list_empty(&status));
+    assert(!valid.in_tree && !split.in_tree && !fresh.in_tree);
+    assert(fresh.freed && !valid.freed && !split.freed);
+    assert(!valid.bo_va && !split.bo_va && list_count(&vm.freed) == 2);
+    assert(list_empty(&vm.freed_explicit) && removed == 3 && traces == 2 && freed == 1);
+    ++cases;
 }
 static void dependencies(void)
 {
@@ -196,7 +256,7 @@ static void dependencies(void)
 }
 int main(void)
 {
-    flags(); retire(); dependencies();
+    flags(); retire(); close_mappings(); dependencies();
     printf("VM explicit unmap: %u cases passed\n", cases);
     return 0;
 }
