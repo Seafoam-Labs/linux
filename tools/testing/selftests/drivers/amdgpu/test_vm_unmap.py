@@ -88,7 +88,8 @@ static void list_move(struct list_head *n, struct list_head *h) { list_del(n); l
 static bool list_empty(struct list_head *h) { return h->next == h; }
 static unsigned list_count(struct list_head *h)
 { unsigned count = 0; for (struct list_head *p = h->next; p != h; p = p->next) ++count; return count; }
-struct amdgpu_device { unsigned unused; };
+struct mutex { bool held; unsigned acquisitions; };
+struct amdgpu_device { struct mutex notifier_lock; };
 struct drm_sched_fence;
 struct dma_fence_ops { unsigned unused; };
 static const struct dma_fence_ops amdgpu_userq_fence_ops, unknown_ops;
@@ -105,7 +106,11 @@ struct amdgpu_vm_bo_base {
     struct amdgpu_vm_bo_base *next;
     struct list_head vm_status;
 };
-struct amdgpu_bo { struct amdgpu_vm_bo_base *vm_bo; };
+struct ttm_tt { bool userptr; };
+struct amdgpu_bo {
+    struct amdgpu_vm_bo_base *vm_bo;
+    struct { struct ttm_tt *ttm; } tbo;
+};
 struct amdgpu_vm { struct list_head freed, freed_explicit; unsigned va; };
 struct amdgpu_bo_va {
     struct amdgpu_vm_bo_base base;
@@ -124,6 +129,20 @@ struct amdgpu_bo_va {
 static unsigned cases, traces, removed, userq_validations, freed;
 static struct amdgpu_vm vm;
 static struct amdgpu_device device;
+static struct amdgpu_bo *closing_bo;
+static bool amdgpu_ttm_tt_is_userptr(const struct ttm_tt *ttm)
+{ return ttm && ttm->userptr; }
+static void mutex_lock(struct mutex *lock)
+{
+    assert(lock == &device.notifier_lock && !lock->held && closing_bo->vm_bo);
+    lock->held = true;
+    ++lock->acquisitions;
+}
+static void mutex_unlock(struct mutex *lock)
+{
+    assert(lock == &device.notifier_lock && lock->held && !closing_bo->vm_bo);
+    lock->held = false;
+}
 static struct dma_fence previous_update;
 static void dma_fence_put(struct dma_fence *f) { assert(f == &previous_update); }
 static void amdgpu_vm_it_remove(struct amdgpu_bo_va_mapping *m, unsigned *tree)
@@ -189,9 +208,10 @@ static void retire(void)
         ++cases;
     }
 }
-static void close_mappings(void)
+static void close_mappings(struct ttm_tt *ttm)
 {
-    struct amdgpu_bo bo = {0};
+    struct amdgpu_bo bo = {.tbo.ttm = ttm};
+    unsigned acquisitions = device.notifier_lock.acquisitions;
     struct amdgpu_bo_va *owner = calloc(1, sizeof(*owner));
     assert(owner);
     bo.vm_bo = &owner->base;
@@ -211,7 +231,11 @@ static void close_mappings(void)
     list_add(&split.list, &owner->invalids);
     traces = removed = freed = 0;
 
+    closing_bo = &bo;
     amdgpu_vm_bo_del(&device, owner);
+    closing_bo = NULL;
+    assert(!device.notifier_lock.held);
+    assert(device.notifier_lock.acquisitions == acquisitions + (ttm && ttm->userptr));
     assert(!bo.vm_bo && list_empty(&status));
     assert(!valid.in_tree && !split.in_tree && !fresh.in_tree);
     assert(fresh.freed && !valid.freed && !split.freed);
@@ -256,7 +280,10 @@ static void dependencies(void)
 }
 int main(void)
 {
-    flags(); retire(); close_mappings(); dependencies();
+    struct ttm_tt ordinary = {0}, userptr = {.userptr = true};
+    flags(); retire();
+    close_mappings(NULL); close_mappings(&ordinary); close_mappings(&userptr);
+    dependencies();
     printf("VM explicit unmap: %u cases passed\n", cases);
     return 0;
 }
