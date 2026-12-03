@@ -25,6 +25,8 @@
 #include <drm/drm_auth.h>
 #include <drm/drm_exec.h>
 #include <linux/pm_runtime.h>
+#include <linux/ratelimit.h>
+#include <linux/sched/signal.h>
 #include <linux/overflow.h>
 #include <drm/drm_drv.h>
 
@@ -35,6 +37,7 @@
 #include "amdgpu_hmm.h"
 #include "amdgpu_userq_fence.h"
 #include "amdgpu_trace.h"
+#include "mes_userqueue.h"
 
 u32 amdgpu_userq_get_supported_ip_mask(struct amdgpu_device *adev)
 {
@@ -47,6 +50,15 @@ u32 amdgpu_userq_get_supported_ip_mask(struct amdgpu_device *adev)
 	}
 
 	return userq_ip_mask;
+}
+
+bool amdgpu_userq_supports_relative_priority(struct amdgpu_device *adev,
+					     u32 ip_type)
+{
+	if (ip_type != AMDGPU_HW_IP_GFX && ip_type != AMDGPU_HW_IP_COMPUTE)
+		return false;
+
+	return adev->userq_funcs[ip_type] == &userq_mes_funcs;
 }
 
 static bool amdgpu_userq_is_reset_type_supported(struct amdgpu_device *adev,
@@ -115,6 +127,108 @@ static void amdgpu_userq_mgr_reset_work(struct work_struct *work)
 	amdgpu_device_gpu_recover(adev, NULL, &reset_context);
 }
 
+static unsigned long amdgpu_userq_hang_timeout(struct amdgpu_usermode_queue *queue)
+{
+	struct amdgpu_device *adev = queue->userq_mgr->adev;
+
+	switch (queue->queue_type) {
+	case AMDGPU_RING_TYPE_COMPUTE:
+		return adev->compute_timeout;
+	case AMDGPU_RING_TYPE_SDMA:
+		return adev->sdma_timeout;
+	default:
+		return adev->gfx_timeout;
+	}
+}
+
+static void amdgpu_userq_arm_hang_detect_work(struct amdgpu_usermode_queue *queue)
+{
+	struct amdgpu_device *adev = queue->userq_mgr->adev;
+	unsigned long delay;
+	u64 progress;
+
+	lockdep_assert_held(&queue->hang_detect_lock);
+	if (queue->hang_detect_stopped)
+		return;
+	if (queue->hang_detect_reset_requested) {
+		mod_delayed_work(adev->reset_domain->wq, &queue->hang_detect_work, 0);
+		return;
+	}
+	if (queue->hang_detect_paused || READ_ONCE(queue->state) != AMDGPU_USERQ_STATE_MAPPED)
+		return;
+	if (!amdgpu_userq_fence_has_pending(queue, &progress)) {
+		queue->hang_detect_armed = false;
+		cancel_delayed_work(&queue->hang_detect_work);
+		return;
+	}
+	if (!queue->hang_detect_armed || progress != queue->hang_detect_progress) {
+		queue->hang_detect_progress = progress;
+		queue->hang_detect_deadline = jiffies + amdgpu_userq_hang_timeout(queue);
+		queue->hang_detect_armed = true;
+	}
+	delay = time_before(jiffies, queue->hang_detect_deadline) ?
+		queue->hang_detect_deadline - jiffies : 0;
+	mod_delayed_work(adev->reset_domain->wq, &queue->hang_detect_work, delay);
+}
+
+void amdgpu_userq_start_hang_detect_work(struct amdgpu_usermode_queue *queue)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&queue->hang_detect_lock, flags);
+	amdgpu_userq_arm_hang_detect_work(queue);
+	spin_unlock_irqrestore(&queue->hang_detect_lock, flags);
+}
+
+void amdgpu_userq_pause_hang_detect_work(struct amdgpu_usermode_queue *queue)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&queue->hang_detect_lock, flags);
+	queue->hang_detect_paused = true;
+	queue->hang_detect_armed = false;
+	if (!queue->hang_detect_reset_requested)
+		cancel_delayed_work(&queue->hang_detect_work);
+	spin_unlock_irqrestore(&queue->hang_detect_lock, flags);
+}
+
+void amdgpu_userq_resume_hang_detect_work(struct amdgpu_usermode_queue *queue)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&queue->hang_detect_lock, flags);
+	queue->hang_detect_paused = false;
+	queue->hang_detect_armed = false;
+	amdgpu_userq_arm_hang_detect_work(queue);
+	spin_unlock_irqrestore(&queue->hang_detect_lock, flags);
+}
+
+void amdgpu_userq_stop_hang_detect_work(struct amdgpu_usermode_queue *queue)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&queue->hang_detect_lock, flags);
+	queue->hang_detect_stopped = true;
+	queue->hang_detect_armed = false;
+	queue->hang_detect_reset_requested = false;
+	spin_unlock_irqrestore(&queue->hang_detect_lock, flags);
+	cancel_delayed_work_sync(&queue->hang_detect_work);
+}
+
+void amdgpu_userq_request_reset(struct amdgpu_usermode_queue *queue)
+{
+	struct amdgpu_device *adev = queue->userq_mgr->adev;
+	unsigned long flags;
+
+	spin_lock_irqsave(&queue->hang_detect_lock, flags);
+	if (!amdgpu_in_reset(adev) && !queue->hang_detect_stopped &&
+	    READ_ONCE(queue->state) != AMDGPU_USERQ_STATE_CANCELED) {
+		queue->hang_detect_reset_requested = true;
+		amdgpu_userq_arm_hang_detect_work(queue);
+	}
+	spin_unlock_irqrestore(&queue->hang_detect_lock, flags);
+}
+
 static void amdgpu_userq_hang_detect_work(struct work_struct *work)
 {
 	struct amdgpu_usermode_queue *queue =
@@ -126,19 +240,62 @@ static void amdgpu_userq_hang_detect_work(struct work_struct *work)
 		adev->userq_funcs[queue->queue_type];
 	struct drm_wedge_task_info *info = NULL;
 	struct amdgpu_task_info *ti = NULL;
-	bool gpu_reset = false;
+	bool gpu_reset = false, reset = false, cancel_only = false;
+	bool process_fences = false;
+	unsigned long flags;
+	u64 progress;
 
-	if (unlikely(adev->debug_disable_gpu_ring_reset)) {
-		dev_err(adev->dev, "userq reset disabled by debug mask\n");
+	if (unlikely(adev->debug_disable_gpu_ring_reset) || !amdgpu_gpu_recovery ||
+	    amdgpu_in_reset(adev))
+		return;
+
+	/* Eviction can hold userq_mutex while waiting for the fence we must recover. */
+	mutex_lock(&queue->state_mutex);
+	spin_lock_irqsave(&queue->hang_detect_lock, flags);
+	if (queue->hang_detect_stopped)
+		goto unlock;
+	if (!queue->hang_detect_reset_requested) {
+		if (queue->hang_detect_paused || queue->state != AMDGPU_USERQ_STATE_MAPPED ||
+		    !queue->hang_detect_armed)
+			goto unlock;
+		if (!amdgpu_userq_fence_has_pending(queue, &progress)) {
+			queue->hang_detect_armed = false;
+			process_fences = true;
+			goto unlock;
+		}
+		if (progress != queue->hang_detect_progress) {
+			queue->hang_detect_progress = progress;
+			queue->hang_detect_deadline = jiffies + amdgpu_userq_hang_timeout(queue);
+			process_fences = true;
+		}
+		if (time_before(jiffies, queue->hang_detect_deadline)) {
+			amdgpu_userq_arm_hang_detect_work(queue);
+			goto unlock;
+		}
+	} else if (queue->state != AMDGPU_USERQ_STATE_MAPPED &&
+		   queue->state != AMDGPU_USERQ_STATE_PREEMPTED &&
+		   queue->state != AMDGPU_USERQ_STATE_HUNG) {
+		queue->hang_detect_reset_requested = false;
+		if (queue->state != AMDGPU_USERQ_STATE_UNMAPPED)
+			goto unlock;
+		cancel_only = true;
+	}
+	queue->hang_detect_stopped = true;
+	queue->hang_detect_armed = false;
+	queue->hang_detect_reset_requested = false;
+	queue->state = cancel_only ? AMDGPU_USERQ_STATE_CANCELED : AMDGPU_USERQ_STATE_HUNG;
+	reset = true;
+unlock:
+	spin_unlock_irqrestore(&queue->hang_detect_lock, flags);
+	mutex_unlock(&queue->state_mutex);
+	if (process_fences)
+		amdgpu_userq_fence_driver_process(queue->fence_drv);
+	if (!reset)
+		return;
+	if (cancel_only) {
+		amdgpu_userq_fence_driver_force_completion(queue);
 		return;
 	}
-
-	/*
-	 * If GPU recovery feature is disabled system-wide,
-	 * skip all reset detection logic
-	 */
-	if (!amdgpu_gpu_recovery)
-		return;
 
 	if (queue->vm && queue->vm->pasid) {
 		ti = amdgpu_vm_get_task_info_pasid(adev, queue->vm->pasid);
@@ -169,42 +326,9 @@ static void amdgpu_userq_hang_detect_work(struct work_struct *work)
 	}
 	amdgpu_vm_put_task_info(ti);
 
-	/*
-	 * Don't schedule the work here! Scheduling or queue work from one reset
-	 * handler to another is illegal if you don't take extra precautions!
-	 */
+	/* The reset worker must not enqueue another reset on the same workqueue. */
 	if (gpu_reset)
 		amdgpu_userq_mgr_reset_work(&queue->userq_mgr->reset_work);
-}
-
-/*
- * Start hang detection for a user queue fence. A delayed work will be scheduled
- * to reset the queues when the fence doesn't signal in time.
- */
-void amdgpu_userq_start_hang_detect_work(struct amdgpu_usermode_queue *queue)
-{
-	struct amdgpu_device *adev;
-	unsigned long timeout_jiffies;
-
-	adev = queue->userq_mgr->adev;
-	/* Determine timeout based on queue type */
-	switch (queue->queue_type) {
-	case AMDGPU_RING_TYPE_GFX:
-		timeout_jiffies = adev->gfx_timeout;
-		break;
-	case AMDGPU_RING_TYPE_COMPUTE:
-		timeout_jiffies = adev->compute_timeout;
-		break;
-	case AMDGPU_RING_TYPE_SDMA:
-		timeout_jiffies = adev->sdma_timeout;
-		break;
-	default:
-		timeout_jiffies = adev->gfx_timeout;
-		break;
-	}
-
-	queue_delayed_work(adev->reset_domain->wq, &queue->hang_detect_work,
-			   timeout_jiffies);
 }
 
 void amdgpu_userq_process_fence_irq(struct amdgpu_device *adev, u32 doorbell)
@@ -212,22 +336,12 @@ void amdgpu_userq_process_fence_irq(struct amdgpu_device *adev, u32 doorbell)
 	struct xarray *xa = &adev->userq_doorbell_xa;
 	struct amdgpu_usermode_queue *queue;
 	unsigned long flags;
-	int r;
 
 	xa_lock_irqsave(xa, flags);
 	queue = xa_load(xa, doorbell);
 	if (queue) {
-		r = amdgpu_userq_fence_driver_process(queue->fence_drv);
-		/*
-		 * We are in interrupt context here, this *can't* wait for
-		 * reset work to finish.
-		 */
-		if (r >= 0)
-			cancel_delayed_work(&queue->hang_detect_work);
-
-		/* Restart the timer when there are still fences pending */
-		if (r == 1)
-			amdgpu_userq_start_hang_detect_work(queue);
+		amdgpu_userq_fence_driver_process(queue->fence_drv);
+		amdgpu_userq_start_hang_detect_work(queue);
 	}
 	xa_unlock_irqrestore(xa, flags);
 }
@@ -241,7 +355,6 @@ int amdgpu_userq_input_va_validate(struct amdgpu_device *adev,
 	struct amdgpu_vm *vm = queue->vm;
 	u64 start_addr;
 	u64 end_addr;
-	u64 start_page;
 
 	/* Caller must hold vm->root.bo reservation */
 	dma_resv_assert_held(queue->vm->root.bo->tbo.base.resv);
@@ -253,16 +366,14 @@ int amdgpu_userq_input_va_validate(struct amdgpu_device *adev,
 	if (check_add_overflow(start_addr, expected_size - 1, &end_addr))
 		return -EINVAL;
 
-	start_page = start_addr >> AMDGPU_GPU_PAGE_SHIFT;
-
-	va_map = amdgpu_vm_bo_lookup_mapping(vm, start_page);
-	if (!va_map)
+	va_map = amdgpu_vm_bo_lookup_mapping(vm, start_addr);
+	if (!va_map || !va_map->bo_va->base.bo)
 		return -EINVAL;
 
-	/* Lookup guarantees start_page is mapped; ensure full span is covered. */
+	/* Lookup guarantees start_addr is mapped; ensure full span is covered. */
 	if ((end_addr >> AMDGPU_GPU_PAGE_SHIFT) <= va_map->last) {
 		va_map->bo_va->userq_va_mapped = true;
-		*va_out = start_page;
+		*va_out = start_addr;
 		return 0;
 	}
 
@@ -317,13 +428,17 @@ static int amdgpu_userq_preempt_helper(struct amdgpu_usermode_queue *queue)
 		adev->userq_funcs[queue->queue_type];
 	int r;
 
+	guard(mutex)(&queue->state_mutex);
+
 	if (queue->state == AMDGPU_USERQ_STATE_MAPPED) {
 		trace_amdgpu_userq_state_start(queue);
 
+		amdgpu_userq_pause_hang_detect_work(queue);
 		r = userq_funcs->preempt(queue);
 		if (r) {
 			trace_amdgpu_userq_state_changed(queue, AMDGPU_USERQ_STATE_HUNG);
 			queue->state = AMDGPU_USERQ_STATE_HUNG;
+			amdgpu_userq_request_reset(queue);
 			return r;
 		} else {
 			trace_amdgpu_userq_state_changed(queue, AMDGPU_USERQ_STATE_PREEMPTED);
@@ -341,16 +456,21 @@ static int amdgpu_userq_restore_helper(struct amdgpu_usermode_queue *queue)
 		adev->userq_funcs[queue->queue_type];
 	int r = 0;
 
-	if (queue->state == AMDGPU_USERQ_STATE_PREEMPTED) {
+	guard(mutex)(&queue->state_mutex);
+
+	if (queue->state == AMDGPU_USERQ_STATE_PREEMPTED &&
+	    !READ_ONCE(queue->hang_detect_stopped)) {
 		trace_amdgpu_userq_state_start(queue);
 
 		r = userq_funcs->restore(queue);
 		if (r) {
 			trace_amdgpu_userq_state_changed(queue, AMDGPU_USERQ_STATE_HUNG);
 			queue->state = AMDGPU_USERQ_STATE_HUNG;
+			amdgpu_userq_request_reset(queue);
 		} else {
 			trace_amdgpu_userq_state_changed(queue, AMDGPU_USERQ_STATE_MAPPED);
 			queue->state = AMDGPU_USERQ_STATE_MAPPED;
+			amdgpu_userq_resume_hang_detect_work(queue);
 		}
 	}
 
@@ -367,10 +487,13 @@ static int amdgpu_userq_unmap_helper(struct amdgpu_usermode_queue *queue)
 
 	/* The reset changes the queue state and the MES is unusable meanwhile */
 	guard(rwsem_read)(&adev->reset_domain->sem);
+	guard(mutex)(&queue->state_mutex);
+
 	if ((queue->state == AMDGPU_USERQ_STATE_MAPPED) ||
 	    (queue->state == AMDGPU_USERQ_STATE_PREEMPTED)) {
 		trace_amdgpu_userq_state_start(queue);
 
+		amdgpu_userq_pause_hang_detect_work(queue);
 		r = userq_funcs->unmap(queue);
 		if (r) {
 			trace_amdgpu_userq_state_changed(queue, AMDGPU_USERQ_STATE_HUNG);
@@ -395,17 +518,25 @@ static int amdgpu_userq_map_helper(struct amdgpu_usermode_queue *queue)
 
 	/* The reset changes the queue state and the MES is unusable meanwhile */
 	guard(rwsem_read)(&adev->reset_domain->sem);
-	if (queue->state == AMDGPU_USERQ_STATE_UNMAPPED) {
+	guard(mutex)(&queue->state_mutex);
+
+	if (queue->state == AMDGPU_USERQ_STATE_UNMAPPED &&
+	    !READ_ONCE(queue->hang_detect_stopped)) {
 		trace_amdgpu_userq_state_start(queue);
 
 		r = userq_funcs->map(queue);
 		if (r) {
+			u64 progress;
+
 			trace_amdgpu_userq_state_changed(queue, AMDGPU_USERQ_STATE_HUNG);
 			queue->state = AMDGPU_USERQ_STATE_HUNG;
+			if (amdgpu_userq_fence_has_pending(queue, &progress))
+				amdgpu_userq_request_reset(queue);
 			return r;
 		} else {
 			trace_amdgpu_userq_state_changed(queue, AMDGPU_USERQ_STATE_MAPPED);
 			queue->state = AMDGPU_USERQ_STATE_MAPPED;
+			amdgpu_userq_resume_hang_detect_work(queue);
 		}
 	}
 
@@ -439,18 +570,26 @@ static void amdgpu_userq_detach_doorbell(struct amdgpu_usermode_queue *queue)
  * Ensures that a valid and not yet signaled eviction fence is attached to the
  * usermode queue before any queue operations proceed. If it is signalled, then
  * rearm a new eviction fence.
+ *
+ * Return: 0 with userq_mutex held, or -ERESTARTSYS without it on interruption.
  */
-void
+int
 amdgpu_userq_ensure_ev_fence(struct amdgpu_userq_mgr *uq_mgr,
 			     struct amdgpu_eviction_fence_mgr *evf_mgr)
 {
 	struct dma_fence *ev_fence;
 
 retry:
+	if (fatal_signal_pending(current))
+		return -ERESTARTSYS;
+
 	/* Flush any pending resume work to create ev_fence */
 	flush_delayed_work(&uq_mgr->resume_work);
 
-	mutex_lock(&uq_mgr->userq_mutex);
+	if (fatal_signal_pending(current) ||
+	    mutex_lock_killable(&uq_mgr->userq_mutex))
+		return -ERESTARTSYS;
+
 	ev_fence = amdgpu_evf_mgr_get_fence(evf_mgr);
 	if (dma_fence_is_signaled(ev_fence)) {
 		dma_fence_put(ev_fence);
@@ -463,6 +602,7 @@ retry:
 		goto retry;
 	}
 	dma_fence_put(ev_fence);
+	return 0;
 }
 
 
@@ -558,12 +698,14 @@ amdgpu_userq_destroy(struct amdgpu_userq_mgr *uq_mgr, struct amdgpu_usermode_que
 	trace_amdgpu_userq_destroy_start(queue);
 
 	cancel_delayed_work_sync(&uq_mgr->resume_work);
-
+	/* Keep recovery available until the final submission completes. */
 	mutex_lock(&uq_mgr->userq_mutex);
 	amdgpu_userq_wait_for_last_fence(queue);
+	mutex_unlock(&uq_mgr->userq_mutex);
+	amdgpu_userq_stop_hang_detect_work(queue);
+	mutex_lock(&uq_mgr->userq_mutex);
 
 	amdgpu_userq_detach_doorbell(queue);
-	cancel_delayed_work_sync(&queue->hang_detect_work);
 
 #if defined(CONFIG_DEBUG_FS)
 	debugfs_remove_recursive(queue->debugfs_queue);
@@ -592,6 +734,7 @@ amdgpu_userq_destroy(struct amdgpu_userq_mgr *uq_mgr, struct amdgpu_usermode_que
 	amdgpu_bo_unref(&queue->db_obj.obj);
 
 	trace_amdgpu_userq_destroy_end(queue, r);
+	mutex_destroy(&queue->state_mutex);
 	kfree(queue);
 
 	pm_runtime_put_autosuspend(adev_to_drm(adev)->dev);
@@ -646,7 +789,9 @@ static int amdgpu_userq_priority_permit(struct drm_file *filp,
 }
 
 static int
-amdgpu_userq_create(struct drm_file *filp, union drm_amdgpu_userq *args)
+amdgpu_userq_create(struct drm_file *filp, union drm_amdgpu_userq *args,
+		    const int *relative_priority,
+		    struct amdgpu_usermode_queue **created_queue)
 {
 	struct amdgpu_fpriv *fpriv = filp->driver_priv;
 	struct amdgpu_userq_mgr *uq_mgr = &fpriv->userq_mgr;
@@ -684,18 +829,25 @@ amdgpu_userq_create(struct drm_file *filp, union drm_amdgpu_userq *args)
 		goto err_pm_runtime;
 	}
 
+	mutex_init(&queue->state_mutex);
+	spin_lock_init(&queue->hang_detect_lock);
+	queue->hang_detect_paused = true;
 	kref_init(&queue->refcount);
 	queue->doorbell_handle = args->in.doorbell_handle;
 	queue->queue_type = args->in.ip_type;
 	queue->vm = &fpriv->vm;
 	queue->priority = priority;
+	queue->relative_priority = relative_priority ? *relative_priority :
+		AMDGPU_MES_PRIORITY_LEVEL_NORMAL;
+	queue->relative_priority_set = relative_priority;
 	queue->xcp_id = (fpriv->xcp_id != AMDGPU_XCP_NO_PARTITION) ?
 				fpriv->xcp_id : 0;
 	queue->userq_mgr = uq_mgr;
 	INIT_DELAYED_WORK(&queue->hang_detect_work,
 			  amdgpu_userq_hang_detect_work);
 
-	r = amdgpu_userq_fence_driver_alloc(adev, &queue->fence_drv);
+	r = amdgpu_userq_fence_driver_alloc(adev, filp->client_id,
+					    &queue->fence_drv);
 	if (r)
 		goto free_queue;
 
@@ -719,7 +871,10 @@ amdgpu_userq_create(struct drm_file *filp, union drm_amdgpu_userq *args)
 		amdgpu_bo_unreserve(fpriv->vm.root.bo);
 		goto free_fence_drv;
 	}
+	r = amdgpu_vm_enable_tlb_fences(adev, &fpriv->vm);
 	amdgpu_bo_unreserve(fpriv->vm.root.bo);
+	if (r)
+		goto free_fence_drv;
 
 	/* Convert relative doorbell offset into absolute doorbell index */
 	db_info.queue_type = queue->queue_type;
@@ -749,7 +904,9 @@ amdgpu_userq_create(struct drm_file *filp, union drm_amdgpu_userq *args)
 	if (r)
 		goto clean_mqd;
 
-	amdgpu_userq_ensure_ev_fence(&fpriv->userq_mgr, &fpriv->evf_mgr);
+	r = amdgpu_userq_ensure_ev_fence(&fpriv->userq_mgr, &fpriv->evf_mgr);
+	if (r)
+		goto erase_doorbell;
 
 	/* don't map the queue if scheduling is halted */
 	if (!adev->userq_halt_for_enforce_isolation ||
@@ -767,6 +924,9 @@ amdgpu_userq_create(struct drm_file *filp, union drm_amdgpu_userq *args)
 	atomic_inc(&uq_mgr->userq_count[queue->queue_type]);
 	mutex_unlock(&uq_mgr->userq_mutex);
 
+	/* Hold an exact identity for private create copy-out and rollback. */
+	if (created_queue)
+		kref_get(&queue->refcount);
 	r = xa_alloc(&uq_mgr->userq_xa, &qid, queue,
 		     XA_LIMIT(1, AMDGPU_MAX_USERQ_COUNT),
 		     GFP_KERNEL);
@@ -776,6 +936,8 @@ amdgpu_userq_create(struct drm_file *filp, union drm_amdgpu_userq *args)
 		 * all cleanup.
 		 */
 		trace_amdgpu_userq_create_end(queue, r);
+		if (created_queue)
+			amdgpu_userq_put(queue);
 		amdgpu_userq_put(queue);
 		return r;
 	}
@@ -783,10 +945,13 @@ amdgpu_userq_create(struct drm_file *filp, union drm_amdgpu_userq *args)
 	amdgpu_debugfs_userq_init(filp, queue, qid);
 	trace_amdgpu_userq_create_end(queue, 0);
 	args->out.queue_id = qid;
+	if (created_queue)
+		*created_queue = queue;
 	return 0;
 
 erase_doorbell:
 	xa_erase_irq(&adev->userq_doorbell_xa, index);
+	amdgpu_userq_stop_hang_detect_work(queue);
 clean_mqd:
 	uq_funcs->mqd_destroy(queue);
 clean_doorbell_bo:
@@ -798,6 +963,7 @@ free_fence_drv:
 	amdgpu_userq_fence_driver_free(queue);
 free_queue:
 	trace_amdgpu_userq_create_end(queue, r);
+	mutex_destroy(&queue->state_mutex);
 	kfree(queue);
 err_pm_runtime:
 	pm_runtime_put_autosuspend(adev_to_drm(adev)->dev);
@@ -909,7 +1075,7 @@ int amdgpu_userq_ioctl(struct drm_device *dev, void *data,
 
 	switch (args->in.op) {
 	case AMDGPU_USERQ_OP_CREATE:
-		r = amdgpu_userq_create(filp, args);
+		r = amdgpu_userq_create(filp, args, NULL, NULL);
 		if (r)
 			drm_file_err(filp, "Failed to create usermode queue\n");
 		break;
@@ -933,6 +1099,44 @@ int amdgpu_userq_ioctl(struct drm_device *dev, void *data,
 	return r;
 }
 
+int amdgpu_userq_create_relative(struct drm_device *dev,
+				 union drm_amdgpu_userq *args,
+				 struct drm_file *filp, int priority,
+				 struct amdgpu_usermode_queue **created_queue)
+{
+	int r;
+
+	if (!amdgpu_userq_enabled(dev))
+		return -EOPNOTSUPP;
+	if (args->in.op != AMDGPU_USERQ_OP_CREATE || priority < -7 || priority > 7)
+		return -EINVAL;
+	r = amdgpu_userq_input_args_validate(dev, args, filp);
+	if (r)
+		return r;
+	if (!amdgpu_userq_supports_relative_priority(drm_to_adev(dev), args->in.ip_type))
+		return -EOPNOTSUPP;
+
+	return amdgpu_userq_create(filp, args, &priority, created_queue);
+}
+
+/* The caller holds a reference, even if another thread reused the queue ID. */
+void amdgpu_userq_create_rollback(struct drm_file *filp, u32 qid,
+				  struct amdgpu_usermode_queue *queue)
+{
+	struct amdgpu_fpriv *fpriv = filp->driver_priv;
+	struct xarray *queues = &fpriv->userq_mgr.userq_xa;
+	bool removed = false;
+
+	xa_lock(queues);
+	if (xa_load(queues, qid) == queue) {
+		__xa_erase(queues, qid);
+		removed = true;
+	}
+	xa_unlock(queues);
+	if (removed)
+		amdgpu_userq_put(queue);
+}
+
 static int
 amdgpu_userq_restore_all(struct amdgpu_userq_mgr *uq_mgr)
 {
@@ -940,15 +1144,22 @@ amdgpu_userq_restore_all(struct amdgpu_userq_mgr *uq_mgr)
 	unsigned long queue_id;
 	int ret = 0, r;
 
-	mutex_lock(&uq_mgr->userq_mutex);
+	lockdep_assert_held(&uq_mgr->userq_mutex);
 	/* Resume all the queues for this process */
 	xa_for_each(&uq_mgr->userq_xa, queue_id, queue) {
 
 		if (!amdgpu_userq_buffer_vas_mapped(queue)) {
 			drm_file_err(uq_mgr->file,
 				     "trying restore queue without va mapping\n");
-			trace_amdgpu_userq_state_changed(queue, AMDGPU_USERQ_STATE_INVALID_VA);
-			queue->state = AMDGPU_USERQ_STATE_INVALID_VA;
+			mutex_lock(&queue->state_mutex);
+			if (queue->state != AMDGPU_USERQ_STATE_HUNG &&
+			    queue->state != AMDGPU_USERQ_STATE_CANCELED) {
+				amdgpu_userq_pause_hang_detect_work(queue);
+				trace_amdgpu_userq_state_changed(queue,
+								 AMDGPU_USERQ_STATE_INVALID_VA);
+				queue->state = AMDGPU_USERQ_STATE_INVALID_VA;
+			}
+			mutex_unlock(&queue->state_mutex);
 			continue;
 		}
 
@@ -956,7 +1167,6 @@ amdgpu_userq_restore_all(struct amdgpu_userq_mgr *uq_mgr)
 		if (r)
 			ret = r;
 	}
-	mutex_unlock(&uq_mgr->userq_mutex);
 
 	if (ret)
 		drm_file_err(uq_mgr->file,
@@ -972,50 +1182,16 @@ static int amdgpu_userq_validate_vm(void *param, struct amdgpu_bo *bo)
 	return ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
 }
 
-/*
- * Handle all individual BOs which were moved, lock and validate them and
- * update the PTs. An evicted individual BO lands on the needs_update list,
- * the evicted one only holds imported DMA-bufs of compute VMs.
- */
-static int
-amdgpu_userq_bo_validate(struct amdgpu_device *adev, struct drm_exec *exec,
-			 struct amdgpu_vm *vm)
+static void amdgpu_userq_put_restore_bos(struct amdgpu_bo ***bos,
+					 unsigned long *num_bos)
 {
-	struct ttm_operation_ctx ctx = { false, false };
-	struct amdgpu_bo_va *bo_va;
-	struct amdgpu_bo *bo, *tmp;
-	int ret;
+	unsigned long i;
 
-	spin_lock(&vm->individual_lock);
-	while (!list_empty(&vm->individual.needs_update)) {
-		bo_va = list_first_entry(&vm->individual.needs_update,
-					 struct amdgpu_bo_va,
-					 base.vm_status);
-		bo = bo_va->base.bo;
-		tmp = amdgpu_bo_ref(bo);
-		spin_unlock(&vm->individual_lock);
-
-		ret = drm_exec_prepare_obj(exec, &bo->tbo.base,
-					   TTM_NUM_MOVE_FENCES + 1);
-		amdgpu_bo_unref(&tmp);
-		if (unlikely(ret))
-			return ret;
-
-		amdgpu_bo_placement_from_domain(bo, bo->allowed_domains);
-		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
-		if (ret)
-			return ret;
-
-		/* This moves the bo_va to the idle list */
-		ret = amdgpu_vm_bo_update(adev, bo_va, false);
-		if (ret)
-			return ret;
-
-		spin_lock(&vm->individual_lock);
-	}
-	spin_unlock(&vm->individual_lock);
-
-	return 0;
+	for (i = 0; i < *num_bos; i++)
+		amdgpu_bo_unref(&(*bos)[i]);
+	kvfree(*bos);
+	*bos = NULL;
+	*num_bos = 0;
 }
 
 /* Make sure the whole VM is ready to be used */
@@ -1023,210 +1199,215 @@ static int
 amdgpu_userq_vm_validate_and_restore_queue(struct amdgpu_userq_mgr *uq_mgr)
 {
 	struct amdgpu_fpriv *fpriv = uq_mgr_to_fpriv(uq_mgr);
-	bool invalidated = false, new_addition = false;
 	struct ttm_operation_ctx ctx = { true, false };
 	struct amdgpu_device *adev = uq_mgr->adev;
-	struct amdgpu_hmm_range *range;
 	struct amdgpu_vm *vm = &fpriv->vm;
-	unsigned long key, tmp_key;
-	struct amdgpu_bo_va *bo_va;
 	struct amdgpu_usermode_queue *queue;
+	struct dma_fence *ev_fence = NULL;
+	struct amdgpu_hmm_range *range;
+	struct amdgpu_bo **bos = NULL;
+	unsigned long num_bos = 0, i, key;
+	struct amdgpu_bo_va *bo_va;
 	struct amdgpu_bo *bo;
 	struct drm_exec exec;
 	struct xarray xa;
+	bool new_addition;
 	int ret;
 
+	trace_amdgpu_userq_restore(vm, true, 0);
 	xa_init(&xa);
 
 retry_lock:
 	drm_exec_init(&exec, DRM_EXEC_IGNORE_DUPLICATES, 0);
 	drm_exec_until_all_locked(&exec) {
-		ret = amdgpu_vm_lock_pd(vm, &exec, 1);
+		amdgpu_userq_put_restore_bos(&bos, &num_bos);
+		/* Reserve slots for the replacement fence and validation moves. */
+		ret = amdgpu_vm_lock_pd(vm, &exec, TTM_NUM_MOVE_FENCES + 1);
 		drm_exec_retry_on_contention(&exec);
-		if (unlikely(ret))
+		if (ret)
 			goto unlock_all;
 
-		ret = amdgpu_vm_lock_individual(vm, &exec, TTM_NUM_MOVE_FENCES + 1);
+		ret = amdgpu_vm_lock_individual(vm, &exec, TTM_NUM_MOVE_FENCES + 1,
+						&bos, &num_bos);
 		drm_exec_retry_on_contention(&exec);
-		if (unlikely(ret))
+		if (ret)
 			goto unlock_all;
 
-		/* This validates PDs, PTs and per VM BOs */
-		ret = amdgpu_vm_validate(adev, vm, NULL,
-					 amdgpu_userq_validate_vm,
-					 NULL);
-		if (unlikely(ret))
-			goto unlock_all;
+		/* A BO can be unmapped while the HMM fault drops our locks. */
+		xa_for_each(&xa, key, range) {
+			ret = drm_exec_prepare_obj(&exec, &range->bo->tbo.base,
+						   TTM_NUM_MOVE_FENCES + 1);
+			drm_exec_retry_on_contention(&exec);
+			if (ret)
+				goto unlock_all;
+		}
 
-		/* This locks and validates the remaining evicted BOs */
-		ret = amdgpu_userq_bo_validate(adev, &exec, vm);
-		drm_exec_retry_on_contention(&exec);
-		if (unlikely(ret))
-			goto unlock_all;
-
-		/*
-		 * WPTR BOs are VM-mapped, but each BO has its own reservation
-		 * object. Lock them into this drm_exec ww context so the later
-		 * amdgpu_bo_gpu_offset() reads are done with the BO resv locked.
-		 */
-		xa_for_each(&uq_mgr->userq_xa, tmp_key, queue) {
-			struct ttm_operation_ctx wptr_ctx = { false, false };
-
+		xa_for_each(&uq_mgr->userq_xa, key, queue) {
 			bo = queue->wptr_obj.obj;
-			if (!bo)
-				continue;
-
+			if (!bo) {
+				ret = -EINVAL;
+				goto unlock_all;
+			}
 			ret = drm_exec_prepare_obj(&exec, &bo->tbo.base,
 						   TTM_NUM_MOVE_FENCES + 1);
 			drm_exec_retry_on_contention(&exec);
-			if (unlikely(ret))
-				goto unlock_all;
-
-			amdgpu_bo_placement_from_domain(bo, bo->allowed_domains);
-			ret = ttm_bo_validate(&bo->tbo, &bo->placement, &wptr_ctx);
-			if (unlikely(ret))
+			if (ret)
 				goto unlock_all;
 		}
 	}
 
-	if (invalidated) {
-		xa_for_each(&xa, tmp_key, range) {
-			bo = range->bo;
-			amdgpu_bo_placement_from_domain(bo, AMDGPU_GEM_DOMAIN_CPU);
-			ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
-			if (ret)
-				goto unlock_all;
-
-			amdgpu_ttm_tt_set_user_pages(bo->tbo.ttm, range);
-
-			amdgpu_bo_placement_from_domain(bo, AMDGPU_GEM_DOMAIN_GTT);
-			ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
-			if (ret)
-				goto unlock_all;
-		}
-		invalidated = false;
+	/* Drop ranges whose BO was closed while the HMM fault dropped locks. */
+	xa_for_each(&xa, key, range) {
+		if (amdgpu_vm_bo_find(vm, range->bo))
+			continue;
+		xa_erase(&xa, key);
+		amdgpu_hmm_range_free(range);
 	}
 
-	ret = amdgpu_vm_handle_moved(adev, vm, NULL);
+	/* Use the snapshot, not state lists which MMU notifiers can reorder. */
+	new_addition = false;
+	for (i = 0; i < num_bos; i++) {
+		bo = bos[i];
+		if (!amdgpu_ttm_tt_is_userptr(bo->tbo.ttm))
+			continue;
+		key = (unsigned long)bo;
+		if (xa_load(&xa, key))
+			continue;
+
+		range = amdgpu_hmm_range_alloc(bo);
+		if (!range) {
+			ret = -ENOMEM;
+			goto unlock_all;
+		}
+		ret = xa_err(xa_store(&xa, key, range, GFP_KERNEL));
+		if (ret) {
+			amdgpu_hmm_range_free(range);
+			goto unlock_all;
+		}
+		new_addition = true;
+	}
+	if (new_addition)
+		goto get_pages;
+
+	/* Install refreshed pages before validating any userptr BO into GTT. */
+	xa_for_each(&xa, key, range) {
+		bo = range->bo;
+		amdgpu_bo_placement_from_domain(bo, AMDGPU_GEM_DOMAIN_CPU);
+		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
+		if (ret)
+			goto unlock_all;
+		amdgpu_ttm_tt_set_user_pages(bo->tbo.ttm, range);
+		amdgpu_bo_placement_from_domain(bo, AMDGPU_GEM_DOMAIN_GTT);
+		ret = ttm_bo_validate(&bo->tbo, &bo->placement, &ctx);
+		if (ret)
+			goto unlock_all;
+	}
+
+	ret = amdgpu_vm_validate(adev, vm, drm_exec_ticket(&exec),
+				 amdgpu_userq_validate_vm, NULL);
 	if (ret)
 		goto unlock_all;
 
-	/*
-	 * PRT/sparse mappings are kept off the vm_bo state lists, so
-	 * amdgpu_vm_handle_moved() does not touch them. Refresh their PTEs
-	 * explicitly here (as the CS path does) so sparse mappings survive a
-	 * VRAM-lost reset.
-	 */
+	/* Every individual BO is reserved, including those sharing a resv. */
+	for (i = 0; i < num_bos; i++) {
+		ret = amdgpu_userq_validate_vm(NULL, bos[i]);
+		if (ret)
+			goto unlock_all;
+	}
+	xa_for_each(&uq_mgr->userq_xa, key, queue) {
+		bo = queue->wptr_obj.obj;
+		ret = amdgpu_userq_validate_vm(NULL, bo);
+		if (ret)
+			goto unlock_all;
+		ret = amdgpu_ttm_alloc_gart(&bo->tbo);
+		if (ret)
+			goto unlock_all;
+		queue->wptr_obj.gpu_addr = amdgpu_bo_gpu_offset(bo) +
+					    queue->wptr_bo_offset;
+	}
+
+	/* Preserve mappings of BOs already locked by this restore operation. */
+	ret = amdgpu_vm_handle_moved(adev, vm, drm_exec_ticket(&exec));
+	if (ret)
+		goto unlock_all;
+
+	/* PRT mappings are kept off the BO state lists. */
 	ret = amdgpu_vm_bo_update(adev, fpriv->prt_va, false);
 	if (ret)
 		goto unlock_all;
-
-	key = 0;
-	/* Validate User Ptr BOs */
-	list_for_each_entry(bo_va, &vm->always_valid.idle, base.vm_status) {
-		bo = bo_va->base.bo;
-		if (!bo)
-			continue;
-
-		if (!amdgpu_ttm_tt_is_userptr(bo->tbo.ttm))
-			continue;
-
-		range = xa_load(&xa, key);
-		if (range && range->bo != bo) {
-			xa_erase(&xa, key);
-			amdgpu_hmm_range_free(range);
-			range = NULL;
-		}
-
-		if (!range) {
-			range = amdgpu_hmm_range_alloc(bo);
-			if (!range) {
-				ret = -ENOMEM;
-				goto unlock_all;
-			}
-
-			xa_store(&xa, key, range, GFP_KERNEL);
-			new_addition = true;
-		}
-		key++;
-	}
-
-	if (new_addition) {
-		drm_exec_fini(&exec);
-		xa_for_each(&xa, tmp_key, range) {
-			if (!range)
-				continue;
-			bo = range->bo;
-			ret = amdgpu_ttm_tt_get_user_pages(bo, range);
-			if (ret)
-				goto free_ranges;
-		}
-
-		invalidated = true;
-		new_addition = false;
-		goto retry_lock;
-	}
-
 	ret = amdgpu_vm_update_pdes(adev, vm, false);
 	if (ret)
 		goto unlock_all;
 
-	/*
-	 * We need to wait for all VM updates to finish before restarting the
-	 * queues. Using the idle list like that is now ok since everything is
-	 * locked in place.
-	 */
-	list_for_each_entry(bo_va, &vm->always_valid.idle, base.vm_status)
-		dma_fence_wait(bo_va->last_pt_update, false);
-	/*
-	 * The PRT bo_va is kept off the state lists, so its PTE update fence
-	 * lands in prt_va->last_pt_update rather than vm->last_update; wait on
-	 * it explicitly (as the CS path syncs it) before restarting queues.
-	 */
+	/* Wait for individual PTE updates without walking mutable state lists. */
+	for (i = 0; i < num_bos; i++) {
+		bo_va = amdgpu_vm_bo_find(vm, bos[i]);
+		if (bo_va)
+			dma_fence_wait(bo_va->last_pt_update, false);
+	}
 	dma_fence_wait(fpriv->prt_va->last_pt_update, false);
 	dma_fence_wait(vm->last_update, false);
+	dma_fence_wait(vm->last_tlb_inv, false);
 
-	xa_for_each(&uq_mgr->userq_xa, tmp_key, queue) {
-		bo = queue->wptr_obj.obj;
-		if (!bo) {
-			ret = -EINVAL;
+	if (!ev_fence) {
+		ev_fence = amdgpu_evf_mgr_prepare(&fpriv->evf_mgr);
+		if (!ev_fence) {
+			ret = -ENOMEM;
 			goto unlock_all;
 		}
-
-		ret = amdgpu_ttm_alloc_gart(&bo->tbo);
-		if (unlikely(ret)) {
-			drm_file_err(uq_mgr->file,
-				     "failed to bind wptr bo to gart on resume, qid=%lu ret=%d\n",
-				     tmp_key, ret);
-			goto unlock_all;
-		}
-
-		queue->wptr_obj.gpu_addr = amdgpu_bo_gpu_offset(bo);
 	}
 
-	ret = amdgpu_evf_mgr_rearm(&fpriv->evf_mgr, &exec);
-	if (ret) {
-		drm_file_err(uq_mgr->file, "Failed to replace eviction fence\n");
-		goto unlock_all;
+	/*
+	 * Do not allocate under notifier_lock. Recheck the page snapshots and
+	 * publish their protection atomically against MMU invalidation. Keep
+	 * userq_mutex until the queues are mapped so an invalidation cannot
+	 * signal the new eviction fence before we restart them.
+	 */
+	mutex_lock(&uq_mgr->userq_mutex);
+	mutex_lock(&adev->notifier_lock);
+	ret = -EAGAIN;
+	xa_for_each(&xa, key, range) {
+		if (!amdgpu_hmm_range_valid(range))
+			goto unlock_notifier;
 	}
+	if (!list_empty(&vm->individual.needs_update) ||
+	    !list_empty(&vm->individual.evicted))
+		goto unlock_notifier;
 
-	ret = amdgpu_userq_restore_all(uq_mgr);
+	amdgpu_evf_mgr_rearm(&fpriv->evf_mgr, &exec, ev_fence);
+	ret = 0;
+unlock_notifier:
+	mutex_unlock(&adev->notifier_lock);
+	if (!ret)
+		ret = amdgpu_userq_restore_all(uq_mgr);
+	mutex_unlock(&uq_mgr->userq_mutex);
 
 unlock_all:
 	drm_exec_fini(&exec);
+	amdgpu_userq_put_restore_bos(&bos, &num_bos);
 free_ranges:
-	xa_for_each(&xa, tmp_key, range) {
-		if (!range)
-			continue;
-		bo = range->bo;
+	xa_for_each(&xa, key, range)
 		amdgpu_hmm_range_free(range);
-	}
 	xa_destroy(&xa);
+	dma_fence_put(ev_fence);
+	trace_amdgpu_userq_restore(vm, false, ret);
 	return ret;
+
+get_pages:
+	drm_exec_fini(&exec);
+	amdgpu_userq_put_restore_bos(&bos, &num_bos);
+	xa_for_each(&xa, key, range) {
+		ret = amdgpu_ttm_tt_get_user_pages(range->bo, range);
+		if (ret)
+			goto free_ranges;
+	}
+	goto retry_lock;
 }
 
 static void amdgpu_userq_restore_worker(struct work_struct *work)
 {
+	static DEFINE_RATELIMIT_STATE(restore_errors, DEFAULT_RATELIMIT_INTERVAL,
+				      DEFAULT_RATELIMIT_BURST);
 	struct amdgpu_userq_mgr *uq_mgr = work_to_uq_mgr(work, resume_work.work);
 	struct amdgpu_fpriv *fpriv = uq_mgr_to_fpriv(uq_mgr);
 	struct dma_fence *ev_fence;
@@ -1237,8 +1418,14 @@ static void amdgpu_userq_restore_worker(struct work_struct *work)
 		goto put_fence;
 
 	ret = amdgpu_userq_vm_validate_and_restore_queue(uq_mgr);
-	if (ret) {
-		drm_file_err(uq_mgr->file, "Failed to validate BOs to restore ret=%d\n", ret);
+	if (ret == -EAGAIN) {
+		/* HMM invalidation can race a page fault. Retry without a new ioctl. */
+		if (!READ_ONCE(fpriv->evf_mgr.shutdown))
+			schedule_delayed_work(&uq_mgr->resume_work, msecs_to_jiffies(1));
+	} else if (ret) {
+		if (__ratelimit(&restore_errors))
+			drm_file_err(uq_mgr->file,
+				     "Failed to validate BOs to restore ret=%d\n", ret);
 		goto put_fence;
 	}
 
@@ -1257,7 +1444,7 @@ void amdgpu_userq_process_reset_irq(struct amdgpu_device *adev,
 	xa_for_each(xa, idx, queue) {
 		if (queue->vm && queue->vm->pasid == pasid &&
 		    queue->doorbell_offset == doorbell_offset) {
-			amdgpu_userq_start_hang_detect_work(queue);
+			amdgpu_userq_request_reset(queue);
 			break;
 		}
 	}
@@ -1404,8 +1591,10 @@ int amdgpu_userq_suspend(struct amdgpu_device *adev)
 			r = amdgpu_userq_preempt_helper(queue);
 		else
 			r = amdgpu_userq_unmap_helper(queue);
-		if (r)
+		if (r) {
+			amdgpu_userq_request_reset(queue);
 			return r;
+		}
 	}
 	return 0;
 }
@@ -1528,8 +1717,14 @@ void amdgpu_userq_pre_reset(struct amdgpu_device *adev)
 	struct amdgpu_usermode_queue *queue;
 	unsigned long queue_id;
 
-	/* TODO: We probably need a new lock for the queue state */
 	xa_for_each(&adev->userq_doorbell_xa, queue_id, queue) {
+		unsigned long flags;
+
+		guard(mutex)(&queue->state_mutex);
+		amdgpu_userq_pause_hang_detect_work(queue);
+		spin_lock_irqsave(&queue->hang_detect_lock, flags);
+		queue->hang_detect_reset_requested = false;
+		spin_unlock_irqrestore(&queue->hang_detect_lock, flags);
 		if (queue->state == AMDGPU_USERQ_STATE_MAPPED) {
 			trace_amdgpu_userq_state_start(queue);
 			userq_funcs = adev->userq_funcs[queue->queue_type];
@@ -1561,7 +1756,9 @@ int amdgpu_userq_post_reset(struct amdgpu_device *adev, bool vram_lost)
 	int ret = 0, r;
 
 	xa_for_each(&adev->userq_doorbell_xa, queue_id, queue) {
-		if (queue->state == AMDGPU_USERQ_STATE_HUNG && !vram_lost) {
+		guard(mutex)(&queue->state_mutex);
+		if (queue->state == AMDGPU_USERQ_STATE_HUNG && !vram_lost &&
+		    !READ_ONCE(queue->hang_detect_stopped)) {
 			trace_amdgpu_userq_state_start(queue);
 
 			userq_funcs = adev->userq_funcs[queue->queue_type];
@@ -1574,6 +1771,7 @@ int amdgpu_userq_post_reset(struct amdgpu_device *adev, bool vram_lost)
 			}
 			trace_amdgpu_userq_state_changed(queue, AMDGPU_USERQ_STATE_MAPPED);
 			queue->state = AMDGPU_USERQ_STATE_MAPPED;
+			amdgpu_userq_resume_hang_detect_work(queue);
 		}
 	}
 

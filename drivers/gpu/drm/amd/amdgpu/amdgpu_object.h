@@ -70,6 +70,8 @@ struct amdgpu_bo_va_mapping {
 	uint64_t			__subtree_last;
 	uint64_t			offset;
 	uint32_t			flags;
+	/* A split on the invalids list may still have live PTEs. */
+	bool				clear_on_unmap;
 };
 
 /* User space allocated BO in a VM */
@@ -125,6 +127,9 @@ struct amdgpu_bo {
 	 * for memory accounting.
 	 */
 	int8_t				xcp_id;
+	/* VM reservation protected. Zero denotes the normal placement priority. */
+	s8				vm_priority_offset;
+	bool				vm_priority_locked;
 };
 
 struct amdgpu_bo_user {

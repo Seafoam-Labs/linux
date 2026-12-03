@@ -45,6 +45,7 @@
 #define dev_fmt(fmt) "kfd_svm: %s: " fmt, __func__
 
 #define AMDGPU_SVM_RANGE_RESTORE_DELAY_MS 1
+#define AMDGPU_SVM_RANGE_UNMAP_RETRY_DELAY msecs_to_jiffies(20)
 
 /* Long enough to ensure no retry fault comes after svm range is restored and
  * page table is updated.
@@ -316,7 +317,7 @@ static void svm_range_free(struct svm_range *prange, bool do_unmap)
 
 	mutex_destroy(&prange->lock);
 	mutex_destroy(&prange->migrate_mutex);
-	kfree(prange);
+	kvfree(prange);
 }
 
 static void
@@ -339,7 +340,7 @@ svm_range *svm_range_new(struct svm_range_list *svms, uint64_t start,
 	struct svm_range *prange;
 	struct kfd_process *p;
 
-	prange = kzalloc_obj(*prange);
+	prange = kvzalloc_flex(*prange, unmap_bitmap, BITS_TO_LONGS(size));
 	if (!prange)
 		return NULL;
 
@@ -348,7 +349,7 @@ svm_range *svm_range_new(struct svm_range_list *svms, uint64_t start,
 	    amdgpu_amdkfd_reserve_mem_limit(NULL, size << PAGE_SHIFT,
 				    KFD_IOC_ALLOC_MEM_FLAGS_USERPTR, 0)) {
 		pr_info("SVM mapping failed, exceeds resident system memory limit\n");
-		kfree(prange);
+		kvfree(prange);
 		return NULL;
 	}
 	prange->npages = size;
@@ -485,42 +486,26 @@ svm_range_validate_svm_bo(struct kfd_node *node, struct svm_range *prange)
 		return true;
 	}
 	if (svm_bo_ref_unless_zero(prange->svm_bo)) {
-		/*
-		 * Migrate from GPU to GPU, remove range from source svm_bo->node
-		 * range list, and return false to allocate svm_bo from destination
-		 * node.
-		 */
-		if (prange->svm_bo->node != node) {
-			mutex_unlock(&prange->lock);
+		struct svm_range_bo *svm_bo = prange->svm_bo;
 
-			spin_lock(&prange->svm_bo->list_lock);
+		if (svm_bo->node != node || READ_ONCE(svm_bo->evicting)) {
+			/* Detach here: eviction can only trylock our migrate_mutex. */
+			spin_lock(&svm_bo->list_lock);
 			list_del_init(&prange->svm_bo_list);
-			spin_unlock(&prange->svm_bo->list_lock);
-
-			svm_range_bo_unref(prange->svm_bo);
+			spin_unlock(&svm_bo->list_lock);
+			prange->svm_bo = NULL;
+			mutex_unlock(&prange->lock);
+			svm_range_bo_unref(svm_bo);
 			return false;
 		}
-		if (READ_ONCE(prange->svm_bo->evicting)) {
-			/* The BO is getting evicted,
-			 * we need to get a new one
-			 */
-			mutex_unlock(&prange->lock);
-			svm_range_bo_unref(prange->svm_bo);
-		} else {
-			/* The BO was still around and we got
-			 * a new reference to it
-			 */
-			mutex_unlock(&prange->lock);
-			pr_debug("reuse old bo svms 0x%p [0x%lx 0x%lx]\n",
-				 prange->svms, prange->start, prange->last);
-
-			prange->ttm_res = prange->svm_bo->bo.tbo.resource;
-			return true;
-		}
-
-	} else {
+		prange->ttm_res = svm_bo->bo.tbo.resource;
 		mutex_unlock(&prange->lock);
+		pr_debug("reuse old bo svms 0x%p [0x%lx 0x%lx]\n",
+			 prange->svms, prange->start, prange->last);
+
+		return true;
 	}
+	mutex_unlock(&prange->lock);
 
 	/* We need a new svm_bo. Spin-loop to wait for concurrent
 	 * svm_range_bo_release to finish removing this range from
@@ -1007,7 +992,7 @@ svm_range_split_array(void *ppnew, void *ppold, size_t size,
 		kvfree(new);
 		return -ENOMEM;
 	}
-	kvfree(pold);
+	/* The caller frees pold once all arrays of the range are split */
 	*(void **)ppold = old;
 	*(void **)ppnew = new;
 
@@ -1018,19 +1003,36 @@ static int
 svm_range_split_pages(struct svm_range *new, struct svm_range *old,
 		      uint64_t start, uint64_t last)
 {
+	dma_addr_t *old_dma[MAX_GPU_INSTANCE];
 	uint64_t npages = last - start + 1;
 	bool has_dma_addr = false;
 	int i, r;
 
+	/*
+	 * Split the arrays of all GPUs before replacing any of them, the old
+	 * range must stay intact if one fails.
+	 */
 	for (i = 0; i < MAX_GPU_INSTANCE; i++) {
+		old_dma[i] = old->dma_addr[i];
 		if (old->dma_addr[i])
 			has_dma_addr = true;
-		r = svm_range_split_array(&new->dma_addr[i], &old->dma_addr[i],
+		r = svm_range_split_array(&new->dma_addr[i], &old_dma[i],
 					  sizeof(*old->dma_addr[i]), old->start,
 					  npages, new->start, new->npages,
 					  old->actual_loc ? &new->vram_pages : NULL);
-		if (r)
+		if (r) {
+			/* new->dma_addr[] goes with the new range */
+			while (i--)
+				if (old_dma[i] != old->dma_addr[i])
+					kvfree(old_dma[i]);
 			return r;
+		}
+	}
+	for (i = 0; i < MAX_GPU_INSTANCE; i++) {
+		if (old_dma[i] == old->dma_addr[i])
+			continue;
+		kvfree(old->dma_addr[i]);
+		old->dma_addr[i] = old_dma[i];
 	}
 	if (old->actual_loc) {
 		/*
@@ -1124,6 +1126,7 @@ svm_range_split_adjust(struct svm_range *new, struct svm_range *old,
 	bitmap_copy(new->bitmap_access, old->bitmap_access, MAX_GPU_INSTANCE);
 	bitmap_copy(new->bitmap_aip, old->bitmap_aip, MAX_GPU_INSTANCE);
 	bitmap_copy(new->bitmap_mapped, old->bitmap_mapped, MAX_GPU_INSTANCE);
+	atomic_set(&new->invalid, atomic_read(&old->invalid));
 	atomic_set(&new->queue_refcount, atomic_read(&old->queue_refcount));
 
 	return 0;
@@ -1404,6 +1407,7 @@ svm_range_unmap_from_gpu(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 {
 	uint64_t init_pte_value = adev->gmc.init_pte_flags;
 	uint64_t gpu_start, gpu_end;
+	int ret;
 
 	/* Convert CPU page range to GPU page range */
 	gpu_start = start * AMDGPU_GPU_PAGES_IN_CPU_PAGE;
@@ -1412,14 +1416,13 @@ svm_range_unmap_from_gpu(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 	pr_debug("CPU[0x%llx 0x%llx] -> GPU[0x%llx 0x%llx]\n", start, last,
 		gpu_start, gpu_end);
 
-	if (!amdgpu_vm_ready(vm)) {
-		pr_debug("VM not ready, canceling unmap\n");
-		return -EINVAL;
-	}
-
-	return amdgpu_vm_update_range(adev, vm, false, true, true, false, NULL, gpu_start,
+	ret = amdgpu_vm_update_range(adev, vm, false, true, true, false, NULL, gpu_start,
 				      gpu_end, init_pte_value, 0, 0, NULL, NULL,
 				      fence);
+	/* EBUSY here means "vm not ready for updates because it in the process of evicting."
+	 * If that is true, it's safe to not update the range now since the vm is not in use.
+	 */
+	return ret == -EBUSY ? 0 : ret;
 }
 
 static int
@@ -1493,6 +1496,11 @@ svm_range_map_to_gpu(struct kfd_process_device *pdd, struct svm_range *prange,
 		pr_debug("VM not ready, canceling map\n");
 		return -EINVAL;
 	}
+
+	/* SVM writes PTEs directly, bypassing amdgpu_vm_bo_update(). */
+	r = amdgpu_vm_clear_freed(adev, vm, &vm->last_update);
+	if (r)
+		return r;
 
 	for (i = offset; i < offset + npages; i++) {
 		uint64_t gpu_start;
@@ -1833,8 +1841,8 @@ static int svm_range_validate_and_map(struct mm_struct *mm,
 				svm_range_lock(prange);
 				if (vma->vm_flags & VM_WRITE)
 					pr_debug("VM_WRITE without VM_READ is not supported");
-				s = max(start, prange->start);
-				e = min(end, prange->last);
+				s = max(addr >> PAGE_SHIFT, prange->start);
+				e = min((next >> PAGE_SHIFT) - 1, prange->last);
 				if (e >= s)
 					r = svm_range_unmap_from_gpus(prange, s, e,
 						       prange->bitmap_mapped,
@@ -1871,11 +1879,12 @@ static int svm_range_validate_and_map(struct mm_struct *mm,
 
 		svm_range_lock(prange);
 
-		/* Free backing memory of hmm_range if it was initialized
-		 * Override return value to TRY AGAIN only if prior returns
-		 * were successful
+		/*
+		 * Retry if the pages were invalidated after they were taken.
+		 * Only check that when taking them succeeded: a range can exist
+		 * without a notifier, e.g. when allocating its PFN array failed.
 		 */
-		if (range && !amdgpu_hmm_range_valid(range) && !r) {
+		if (!r && !amdgpu_hmm_range_valid(range)) {
 			pr_debug("hmm update the range, need validate again\n");
 			r = -EAGAIN;
 		}
@@ -1883,7 +1892,7 @@ static int svm_range_validate_and_map(struct mm_struct *mm,
 		/* Free the hmm range */
 		amdgpu_hmm_range_free(range);
 
-		if (!r && !list_empty(&prange->child_list)) {
+		if (!r && (prange->unmap_pending || !list_empty(&prange->child_list))) {
 			pr_debug("range split by unmap in parallel, validate again\n");
 			r = -EAGAIN;
 		}
@@ -1919,25 +1928,32 @@ free_ctx:
 	return r;
 }
 
+static int svm_range_flush_deferred_work(struct svm_range_list *svms)
+{
+	flush_delayed_work(&svms->deferred_list_work);
+	return READ_ONCE(svms->deferred_unmap_failed) ? -ENOMEM : 0;
+}
+
 /**
  * svm_range_list_lock_and_flush_work - flush pending deferred work
  *
  * @svms: the svm range list
  * @mm: the mm structure
  *
- * Context: Returns with mmap write lock held, pending deferred work flushed
+ * Return: 0 with mmap write lock held, or -ENOMEM if a split is pending.
  *
  */
-void
+int
 svm_range_list_lock_and_flush_work(struct svm_range_list *svms,
 				   struct mm_struct *mm)
 {
 retry_flush_work:
-	flush_work(&svms->deferred_list_work);
+	if (svm_range_flush_deferred_work(svms))
+		return -ENOMEM;
 	mmap_write_lock(mm);
 
 	if (list_empty(&svms->deferred_range_list))
-		return;
+		return 0;
 	mmap_write_unlock(mm);
 	pr_debug("retry flush\n");
 	goto retry_flush_work;
@@ -1973,7 +1989,9 @@ static void svm_range_restore_work(struct work_struct *work)
 	}
 
 	mutex_lock(&process_info->lock);
-	svm_range_list_lock_and_flush_work(svms, mm);
+	r = svm_range_list_lock_and_flush_work(svms, mm);
+	if (r)
+		goto out_unlock_process;
 	mutex_lock(&svms->lock);
 
 	evicted_ranges = atomic_read(&svms->evicted_ranges);
@@ -2025,6 +2043,7 @@ static void svm_range_restore_work(struct work_struct *work)
 out_reschedule:
 	mutex_unlock(&svms->lock);
 	mmap_write_unlock(mm);
+out_unlock_process:
 	mutex_unlock(&process_info->lock);
 
 	/* If validation failed, reschedule another attempt, unless the
@@ -2095,21 +2114,30 @@ svm_range_evict(struct svm_range *prange, struct mm_struct *mm,
 		if (prange->start <= last && prange->last >= start)
 			atomic_inc(&prange->invalid);
 
+		/* The MMU notifier must not return before the GPU has stopped
+		 * accessing the invalidated pages. Only the first eviction stops
+		 * the queues, which takes milliseconds (HWS preemption on every
+		 * GPU of the process). Serialize all evictions of this process so
+		 * that a concurrent invalidation of another range waits until
+		 * that quiesce has completed instead of returning while queues
+		 * still run on stale PTEs.
+		 */
+		mutex_lock(&svms->evict_lock);
 		evicted_ranges = atomic_inc_return(&svms->evicted_ranges);
-		if (evicted_ranges != 1)
-			return r;
+		if (evicted_ranges == 1) {
+			pr_debug("evicting svms 0x%p range [0x%lx 0x%lx]\n",
+				 prange->svms, prange->start, prange->last);
 
-		pr_debug("evicting svms 0x%p range [0x%lx 0x%lx]\n",
-			 prange->svms, prange->start, prange->last);
+			/* First eviction, stop the queues */
+			r = kgd2kfd_quiesce_mm(mm, KFD_QUEUE_EVICTION_TRIGGER_SVM);
+			if (r)
+				pr_debug("failed to quiesce KFD\n");
 
-		/* First eviction, stop the queues */
-		r = kgd2kfd_quiesce_mm(mm, KFD_QUEUE_EVICTION_TRIGGER_SVM);
-		if (r)
-			pr_debug("failed to quiesce KFD\n");
-
-		pr_debug("schedule to restore svm %p ranges\n", svms);
-		queue_delayed_work(system_freezable_wq, &svms->restore_work,
-			msecs_to_jiffies(AMDGPU_SVM_RANGE_RESTORE_DELAY_MS));
+			pr_debug("schedule to restore svm %p ranges\n", svms);
+			queue_delayed_work(system_freezable_wq, &svms->restore_work,
+					   msecs_to_jiffies(AMDGPU_SVM_RANGE_RESTORE_DELAY_MS));
+		}
+		mutex_unlock(&svms->evict_lock);
 	} else {
 		unsigned long s, l;
 		uint32_t trigger;
@@ -2126,7 +2154,7 @@ svm_range_evict(struct svm_range *prange, struct mm_struct *mm,
 			s = max(start, pchild->start);
 			l = min(last, pchild->last);
 			if (l >= s)
-				svm_range_unmap_from_gpus(pchild, s, l, prange->bitmap_mapped,
+				svm_range_unmap_from_gpus(pchild, s, l, pchild->bitmap_mapped,
 							  trigger);
 			mutex_unlock(&pchild->lock);
 		}
@@ -2150,14 +2178,25 @@ static struct svm_range *svm_range_clone(struct svm_range *old)
 		svm_range_free(new, false);
 		return NULL;
 	}
-	if (old->svm_bo) {
+
+	/* old->lock keeps old->svm_bo alive while taking the reference */
+	mutex_lock(&old->lock);
+	if (svm_bo_ref_unless_zero(old->svm_bo)) {
 		new->ttm_res = old->ttm_res;
 		new->offset = old->offset;
-		new->svm_bo = svm_range_bo_ref(old->svm_bo);
+		new->svm_bo = old->svm_bo;
 		spin_lock(&new->svm_bo->list_lock);
 		list_add(&new->svm_bo_list, &new->svm_bo->range_list);
 		spin_unlock(&new->svm_bo->list_lock);
 	}
+	mutex_unlock(&old->lock);
+
+	/* prange only holds an svm_bo reference while ttm_res is set, unref
+	 * outside old->lock, svm_range_bo_release takes it and would deadlock.
+	 */
+	if (new->svm_bo && !new->ttm_res)
+		svm_range_bo_unref(new->svm_bo);
+
 	new->flags = old->flags;
 	new->preferred_loc = old->preferred_loc;
 	new->prefetch_loc = old->prefetch_loc;
@@ -2466,25 +2505,34 @@ static void svm_range_drain_retry_fault(struct svm_range_list *svms)
 	}
 }
 
+static int svm_range_retry_unmap(struct svm_range *parent);
+
 static void svm_range_deferred_list_work(struct work_struct *work)
 {
 	struct svm_range_list *svms;
 	struct svm_range *prange;
 	struct mm_struct *mm;
 
-	svms = container_of(work, struct svm_range_list, deferred_list_work);
+	svms = container_of(to_delayed_work(work), struct svm_range_list, deferred_list_work);
 	pr_debug("enter svms 0x%p\n", svms);
 
 	spin_lock(&svms->deferred_list_lock);
 	while (!list_empty(&svms->deferred_range_list)) {
 		prange = list_first_entry(&svms->deferred_range_list,
 					  struct svm_range, deferred_list);
+		mm = prange->work_item.mm;
+		if (!mmget_not_zero(mm)) {
+			/* The notifiers and any split children go away at teardown. */
+			list_del_init(&prange->deferred_list);
+			spin_unlock(&svms->deferred_list_lock);
+			mmdrop(mm);
+			spin_lock(&svms->deferred_list_lock);
+			continue;
+		}
 		spin_unlock(&svms->deferred_list_lock);
 
 		pr_debug("prange 0x%p [0x%lx 0x%lx] op %d\n", prange,
 			 prange->start, prange->last, prange->work_item.op);
-
-		mm = prange->work_item.mm;
 
 		mmap_write_lock(mm);
 
@@ -2496,12 +2544,31 @@ static void svm_range_deferred_list_work(struct work_struct *work)
 		 *    lock and continue because deferred_list is empty, but
 		 *    deferred_list work is actually waiting for mmap lock.
 		 */
+		mutex_lock(&svms->lock);
+		mutex_lock(&prange->migrate_mutex);
+		if (prange->unmap_pending) {
+			int r;
+
+			svm_range_lock(prange);
+			r = svm_range_retry_unmap(prange);
+			svm_range_unlock(prange);
+			if (r) {
+				spin_lock(&svms->deferred_list_lock);
+				list_move_tail(&prange->deferred_list, &svms->deferred_range_list);
+				WRITE_ONCE(svms->deferred_unmap_failed, true);
+				schedule_delayed_work(&svms->deferred_list_work,
+						      AMDGPU_SVM_RANGE_UNMAP_RETRY_DELAY);
+				spin_unlock(&svms->deferred_list_lock);
+				mutex_unlock(&prange->migrate_mutex);
+				mutex_unlock(&svms->lock);
+				mmap_write_unlock(mm);
+				mmput_async(mm);
+				return;
+			}
+		}
 		spin_lock(&svms->deferred_list_lock);
 		list_del_init(&prange->deferred_list);
 		spin_unlock(&svms->deferred_list_lock);
-
-		mutex_lock(&svms->lock);
-		mutex_lock(&prange->migrate_mutex);
 		while (!list_empty(&prange->child_list)) {
 			struct svm_range *pchild;
 
@@ -2518,13 +2585,12 @@ static void svm_range_deferred_list_work(struct work_struct *work)
 		mutex_unlock(&svms->lock);
 		mmap_write_unlock(mm);
 
-		/* Pairs with mmget in svm_range_add_list_work. If dropping the
-		 * last mm refcount, schedule release work to avoid circular locking
-		 */
 		mmput_async(mm);
+		mmdrop(mm);
 
 		spin_lock(&svms->deferred_list_lock);
 	}
+	WRITE_ONCE(svms->deferred_unmap_failed, false);
 	spin_unlock(&svms->deferred_list_lock);
 	pr_debug("exit svms 0x%p\n", svms);
 }
@@ -2542,17 +2608,13 @@ svm_range_add_list_work(struct svm_range_list *svms, struct svm_range *prange,
 		    prange->work_item.op != SVM_OP_UNMAP_RANGE)
 			prange->work_item.op = op;
 	} else {
-		/* Pairs with mmput in deferred_list_work.
-		 * If process is exiting and mm is gone, don't update mmu notifier.
-		 */
-		if (mmget_not_zero(mm)) {
-			prange->work_item.mm = mm;
-			prange->work_item.op = op;
-			list_add_tail(&prange->deferred_list,
-				      &prange->svms->deferred_range_list);
-			pr_debug("add prange 0x%p [0x%lx 0x%lx] to work list op %d\n",
-				 prange, prange->start, prange->last, op);
-		}
+		/* A queued retry must not keep an exiting address space alive. */
+		mmgrab(mm);
+		prange->work_item.mm = mm;
+		prange->work_item.op = op;
+		list_add_tail(&prange->deferred_list, &svms->deferred_range_list);
+		pr_debug("add prange 0x%p [0x%lx 0x%lx] to work list op %d\n",
+			 prange, prange->start, prange->last, op);
 	}
 	spin_unlock(&svms->deferred_list_lock);
 }
@@ -2561,30 +2623,40 @@ void schedule_deferred_list_work(struct svm_range_list *svms)
 {
 	spin_lock(&svms->deferred_list_lock);
 	if (!list_empty(&svms->deferred_range_list))
-		schedule_work(&svms->deferred_list_work);
+		schedule_delayed_work(&svms->deferred_list_work, 0);
 	spin_unlock(&svms->deferred_list_lock);
 }
 
-static void
+static int
 svm_range_unmap_split(struct svm_range *parent, struct svm_range *prange, unsigned long start,
 		      unsigned long last)
 {
 	struct svm_range *head;
 	struct svm_range *tail;
+	int r;
 
 	if (prange->work_item.op == SVM_OP_UNMAP_RANGE) {
 		pr_debug("prange 0x%p [0x%lx 0x%lx] is already freed\n", prange,
 			 prange->start, prange->last);
-		return;
+		return 0;
 	}
 	if (start > prange->last || last < prange->start)
-		return;
+		return 0;
 
 	head = tail = prange;
-	if (start > prange->start)
-		svm_range_split(prange, prange->start, start - 1, &tail);
-	if (last < tail->last)
-		svm_range_split(tail, last + 1, tail->last, &head);
+	if (start > prange->start) {
+		r = svm_range_split(prange, prange->start, start - 1, &tail);
+		if (r)
+			return r;
+	}
+	if (last < tail->last) {
+		r = svm_range_split(tail, last + 1, tail->last, &head);
+		if (r) {
+			if (tail != prange)
+				svm_range_add_child(parent, tail, SVM_OP_ADD_RANGE);
+			return r;
+		}
+	}
 
 	if (head != prange && tail != prange) {
 		svm_range_add_child(parent, head, SVM_OP_UNMAP_RANGE);
@@ -2596,6 +2668,38 @@ svm_range_unmap_split(struct svm_range *parent, struct svm_range *prange, unsign
 	} else if (parent != prange) {
 		prange->work_item.op = SVM_OP_UNMAP_RANGE;
 	}
+	return 0;
+}
+
+/* Replay the metadata changes after the notifier has cleared the GPU PTEs. */
+static int svm_range_retry_unmap(struct svm_range *parent)
+{
+	unsigned long base = parent->notifier.interval_tree.start >> PAGE_SHIFT;
+	unsigned long pages = (parent->notifier.interval_tree.last >> PAGE_SHIFT) - base + 1;
+	unsigned long first, end;
+	struct svm_range *child;
+	int r;
+
+	for_each_set_bitrange(first, end, parent->unmap_bitmap, pages) {
+		unsigned long start = base + first, last = base + end - 1;
+		bool remove_parent = start <= parent->start && last >= parent->last;
+
+		list_for_each_entry(child, &parent->child_list, child_list) {
+			mutex_lock_nested(&child->lock, 1);
+			r = svm_range_unmap_split(parent, child, start, last);
+			mutex_unlock(&child->lock);
+			if (r)
+				return r;
+		}
+		r = svm_range_unmap_split(parent, parent, start, last);
+		if (r)
+			return r;
+		if (remove_parent)
+			parent->work_item.op = SVM_OP_UNMAP_RANGE;
+		bitmap_clear(parent->unmap_bitmap, first, end - first);
+	}
+	WRITE_ONCE(parent->unmap_pending, false);
+	return 0;
 }
 
 static void
@@ -2607,7 +2711,7 @@ svm_range_unmap_from_cpu(struct mm_struct *mm, struct svm_range *prange,
 	struct svm_range *pchild;
 	struct kfd_process *p;
 	unsigned long s, l;
-	bool unmap_parent;
+	bool unmap_parent, pending = prange->unmap_pending;
 
 	if (atomic_read(&prange->queue_refcount)) {
 		int r;
@@ -2636,15 +2740,21 @@ svm_range_unmap_from_cpu(struct mm_struct *mm, struct svm_range *prange,
 		s = max(start, pchild->start);
 		l = min(last, pchild->last);
 		if (l >= s)
-			svm_range_unmap_from_gpus(pchild, s, l, prange->bitmap_mapped, trigger);
-		svm_range_unmap_split(prange, pchild, start, last);
+			svm_range_unmap_from_gpus(pchild, s, l, pchild->bitmap_mapped, trigger);
+		if (!pending && svm_range_unmap_split(prange, pchild, start, last))
+			pending = true;
 		mutex_unlock(&pchild->lock);
 	}
 	s = max(start, prange->start);
 	l = min(last, prange->last);
 	if (l >= s)
 		svm_range_unmap_from_gpus(prange, s, l, prange->bitmap_mapped, trigger);
-	svm_range_unmap_split(prange, prange, start, last);
+	if (pending || svm_range_unmap_split(prange, prange, start, last)) {
+		unsigned long base = prange->notifier.interval_tree.start >> PAGE_SHIFT;
+
+		bitmap_set(prange->unmap_bitmap, start - base, last - start + 1);
+		WRITE_ONCE(prange->unmap_pending, true);
+	}
 
 	if (unmap_parent)
 		svm_range_add_list_work(svms, prange, mm, SVM_OP_UNMAP_RANGE);
@@ -3002,6 +3112,10 @@ static bool svm_range_skip_recover(struct svm_range *prange)
 	struct svm_range_list *svms = prange->svms;
 
 	spin_lock(&svms->deferred_list_lock);
+	if (READ_ONCE(prange->unmap_pending)) {
+		spin_unlock(&svms->deferred_list_lock);
+		return true;
+	}
 	if (list_empty(&prange->deferred_list) &&
 	    list_empty(&prange->child_list)) {
 		spin_unlock(&svms->deferred_list_lock);
@@ -3066,8 +3180,9 @@ svm_fault_allowed(struct vm_area_struct *vma, bool write_fault)
 int
 svm_range_restore_pages(struct amdgpu_device *adev, unsigned int pasid,
 			uint32_t vmid, uint32_t node_id,
-			uint64_t addr, uint64_t ts, bool write_fault)
+			uint64_t fault_addr, uint64_t ts, bool write_fault)
 {
+	uint64_t addr = fault_addr >> PAGE_SHIFT;
 	unsigned long start, last, size;
 	struct mm_struct *mm = NULL;
 	struct svm_range_list *svms;
@@ -3185,7 +3300,7 @@ retry_write_locked:
 	mutex_lock(&prange->migrate_mutex);
 
 	if (svm_range_skip_recover(prange)) {
-		amdgpu_gmc_filter_faults_remove(node->adev, addr, pasid);
+		amdgpu_gmc_filter_faults_remove(node->adev, fault_addr, pasid);
 		r = 0;
 		goto out_unlock_range;
 	}
@@ -3289,7 +3404,7 @@ out:
 
 	if (r == -EAGAIN) {
 		pr_debug("recover vm fault later\n");
-		amdgpu_gmc_filter_faults_remove(node->adev, addr, pasid);
+		amdgpu_gmc_filter_faults_remove(node->adev, fault_addr, pasid);
 		r = 0;
 	}
 	return r;
@@ -3363,8 +3478,7 @@ void svm_range_list_fini(struct kfd_process *p)
 
 	cancel_delayed_work_sync(&p->svms.restore_work);
 
-	/* Ensure list work is finished before process is destroyed */
-	flush_work(&p->svms.deferred_list_work);
+	disable_delayed_work_sync(&p->svms.deferred_list_work);
 
 	/*
 	 * Ensure no retry fault comes in afterwards, as page fault handler will
@@ -3375,11 +3489,27 @@ void svm_range_list_fini(struct kfd_process *p)
 	svm_range_drain_retry_fault(&p->svms);
 
 	list_for_each_entry_safe(prange, next, &p->svms.list, list) {
+		struct svm_range *child, *tmp;
+		struct mm_struct *mm = NULL;
+
 		svm_range_unlink(prange);
 		svm_range_remove_notifier(prange);
+		spin_lock(&p->svms.deferred_list_lock);
+		if (!list_empty(&prange->deferred_list)) {
+			list_del_init(&prange->deferred_list);
+			mm = prange->work_item.mm;
+		}
+		spin_unlock(&p->svms.deferred_list_lock);
+		if (mm)
+			mmdrop(mm);
+		list_for_each_entry_safe(child, tmp, &prange->child_list, child_list) {
+			list_del_init(&child->child_list);
+			svm_range_free(child, true);
+		}
 		svm_range_free(prange, true);
 	}
 
+	mutex_destroy(&p->svms.evict_lock);
 	mutex_destroy(&p->svms.lock);
 
 	pr_debug("process pid %d svms 0x%p done\n",
@@ -3393,11 +3523,12 @@ int svm_range_list_init(struct kfd_process *p)
 
 	svms->objects = RB_ROOT_CACHED;
 	mutex_init(&svms->lock);
+	mutex_init(&svms->evict_lock);
 	INIT_LIST_HEAD(&svms->list);
 	atomic_set(&svms->evicted_ranges, 0);
 	atomic_set(&svms->drain_pagefaults, 0);
 	INIT_DELAYED_WORK(&svms->restore_work, svm_range_restore_work);
-	INIT_WORK(&svms->deferred_list_work, svm_range_deferred_list_work);
+	INIT_DELAYED_WORK(&svms->deferred_list_work, svm_range_deferred_list_work);
 	INIT_LIST_HEAD(&svms->deferred_range_list);
 	INIT_LIST_HEAD(&svms->criu_svm_metadata_list);
 	spin_lock_init(&svms->deferred_list_lock);
@@ -3663,10 +3794,8 @@ int svm_range_evict_svm_bo(struct amdgpu_bo *bo)
 	if (!svm_bo_ref_unless_zero(svm_bo))
 		return 0;
 
-	if (!mmget_not_zero(svm_bo->mm)) {
-		svm_range_bo_unref(svm_bo);
-		return 0;
-	}
+	if (!mmget_not_zero(svm_bo->mm))
+		goto check_refs;
 	mm = svm_bo->mm;
 
 	/*
@@ -3693,18 +3822,14 @@ int svm_range_evict_svm_bo(struct amdgpu_bo *bo)
 		int retries = 3;
 
 		/*
-		 * Trylock migrate_mutex under list_lock, before unlinking the
-		 * range, so svm_range_free() cannot free it under us. On
-		 * contention the owner is migrating this range; skip the BO.
+		 * Trylock migrate_mutex under list_lock so svm_range_free()
+		 * cannot free the range under us. Skip busy ranges.
 		 */
 		if (!mutex_trylock(&prange->migrate_mutex)) {
 			pr_debug("skip eviction, contended migrate_mutex\n");
-			/* Clear evicting so the BO keeps being reused. */
-			WRITE_ONCE(svm_bo->evicting, 0);
 			r = -EBUSY;
 			break;
 		}
-		list_del_init(&prange->svm_bo_list);
 		spin_unlock(&svm_bo->list_lock);
 
 		pr_debug("svms 0x%p [0x%lx 0x%lx]\n", prange->svms,
@@ -3719,11 +3844,14 @@ int svm_range_evict_svm_bo(struct amdgpu_bo *bo)
 					KFD_MIGRATE_TRIGGER_TTM_EVICTION, NULL);
 		} while (!r && prange->actual_loc && --retries);
 
-		if (!r && prange->actual_loc)
-			pr_info_once("Migration failed during eviction");
-
-		if (!prange->actual_loc) {
+		if (prange->actual_loc) {
+			if (!r)
+				r = -EBUSY;
+		} else {
 			mutex_lock(&prange->lock);
+			spin_lock(&svm_bo->list_lock);
+			list_del_init(&prange->svm_bo_list);
+			spin_unlock(&svm_bo->list_lock);
 			prange->svm_bo = NULL;
 			mutex_unlock(&prange->lock);
 		}
@@ -3736,10 +3864,12 @@ int svm_range_evict_svm_bo(struct amdgpu_bo *bo)
 	/* Defer mmput: exit_mmap() must not run under the BO reservation. */
 	mmput_async(mm);
 
-	/* This is the last reference to svm_bo, after svm_range_vram_node_free
-	 * has been called in svm_migrate_vram_to_ram
-	 */
-	WARN_ONCE(!r && kref_read(&svm_bo->kref) != 1, "This was not the last reference\n");
+check_refs:
+	/* Forked mappings can keep device pages alive after the owning mm exits. */
+	if (!r && kref_read(&svm_bo->kref) != 1)
+		r = -EBUSY;
+	if (r)
+		WRITE_ONCE(svm_bo->evicting, 0);
 	svm_range_bo_unref(svm_bo);
 
 	return r;
@@ -3762,6 +3892,24 @@ static bool svm_range_needs_unmap(struct kfd_process *p, struct svm_range *prang
 	bitmap_clear(prange->bitmap_needs_unmap, 0, MAX_GPU_INSTANCE);
 
 	return bitmap_empty(prange->bitmap_mapped, MAX_GPU_INSTANCE);
+}
+
+/* The old notifier can receive invalidations until its removal completes. */
+static void svm_range_transfer_eviction(struct svm_range *old)
+{
+	struct interval_tree_node *node;
+	int invalid = atomic_read(&old->invalid);
+
+	if (!invalid)
+		return;
+
+	node = interval_tree_iter_first(&old->svms->objects, old->start, old->last);
+	while (node) {
+		struct svm_range *new = container_of(node, struct svm_range, it_node);
+
+		atomic_cmpxchg(&new->invalid, 0, invalid);
+		node = interval_tree_iter_next(node, old->start, old->last);
+	}
 }
 
 static int
@@ -3795,7 +3943,9 @@ svm_range_set_attr(struct kfd_process *p, struct mm_struct *mm,
 
 	mutex_lock(&process_info->lock);
 
-	svm_range_list_lock_and_flush_work(svms, mm);
+	r = svm_range_list_lock_and_flush_work(svms, mm);
+	if (r)
+		goto out;
 
 	r = svm_range_is_valid(p, start, size);
 	if (r) {
@@ -3831,6 +3981,7 @@ svm_range_set_attr(struct kfd_process *p, struct mm_struct *mm,
 			 prange->last);
 		svm_range_unlink(prange);
 		svm_range_remove_notifier(prange);
+		svm_range_transfer_eviction(prange);
 		svm_range_free(prange, false);
 	}
 
@@ -3941,7 +4092,9 @@ svm_range_get_attr(struct kfd_process *p, struct mm_struct *mm,
 	 * would be a race condition in the application anyway, and undefined
 	 * behaviour is acceptable in that case.
 	 */
-	flush_work(&p->svms.deferred_list_work);
+	r = svm_range_flush_deferred_work(&p->svms);
+	if (r)
+		return r;
 
 	mmap_read_lock(mm);
 	r = svm_range_is_valid(p, start, size);
@@ -4213,19 +4366,17 @@ int kfd_criu_restore_svm(struct kfd_process *p,
 	svm_priv_data_size = sizeof(struct kfd_criu_svm_range_priv_data) +
 								svm_attrs_size;
 
+	if (*priv_data_offset + svm_priv_data_size > max_priv_data_size)
+		return -EINVAL;
+
 	criu_svm_md = kzalloc(svm_object_md_size, GFP_KERNEL);
 	if (!criu_svm_md) {
 		pr_err("failed to allocate memory to store svm metadata\n");
 		return -ENOMEM;
 	}
-	if (*priv_data_offset + svm_priv_data_size > max_priv_data_size) {
-		ret = -EINVAL;
-		goto exit;
-	}
 
-	ret = copy_from_user(&criu_svm_md->data, user_priv_ptr + *priv_data_offset,
-			     svm_priv_data_size);
-	if (ret) {
+	if (copy_from_user(&criu_svm_md->data, user_priv_ptr + *priv_data_offset,
+			   svm_priv_data_size)) {
 		ret = -EFAULT;
 		goto exit;
 	}

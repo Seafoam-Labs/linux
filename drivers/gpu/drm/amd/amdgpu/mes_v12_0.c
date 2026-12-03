@@ -242,14 +242,20 @@ static int mes_v12_0_submit_pkt_and_poll_completion(struct amdgpu_mes *mes,
 	if (r < 1 || !(lower_32_bits(*status_ptr))) {
 
 		if (misc_op_str)
-			dev_err(adev->dev, "MES(%d) failed to respond to msg=%s (%s)\n",
-				pipe, op_str, misc_op_str);
+			dev_err(adev->dev,
+				"MES(%d) failed to respond to msg=%s (%s) fence_wait_ret=%ld status=0x%x_%x\n",
+				pipe, op_str, misc_op_str, r,
+				upper_32_bits(*status_ptr), lower_32_bits(*status_ptr));
 		else if (op_str)
-			dev_err(adev->dev, "MES(%d) failed to respond to msg=%s\n",
-				pipe, op_str);
+			dev_err(adev->dev,
+				"MES(%d) failed to respond to msg=%s fence_wait_ret=%ld status=0x%x_%x\n",
+				pipe, op_str, r,
+				upper_32_bits(*status_ptr), lower_32_bits(*status_ptr));
 		else
-			dev_err(adev->dev, "MES(%d) failed to respond to msg=%d\n",
-				pipe, x_pkt->header.opcode);
+			dev_err(adev->dev,
+				"MES(%d) failed to respond to msg=%d fence_wait_ret=%ld status=0x%x_%x\n",
+				pipe, x_pkt->header.opcode, r,
+				upper_32_bits(*status_ptr), lower_32_bits(*status_ptr));
 
 		while (halt_if_hws_hang)
 			schedule();
@@ -327,8 +333,11 @@ static int mes_v12_0_add_hw_queue(struct amdgpu_mes *mes,
 	mes_add_queue_pkt.process_context_addr = input->process_context_addr;
 	mes_add_queue_pkt.gang_quantum = input->gang_quantum;
 	mes_add_queue_pkt.gang_context_addr = input->gang_context_addr;
-	mes_add_queue_pkt.inprocess_gang_priority =
-		convert_to_mes_priority_level(input->inprocess_gang_priority);
+	if (input->raw_inprocess_priority)
+		mes_add_queue_pkt.inprocess_gang_priority = input->inprocess_gang_priority;
+	else
+		mes_add_queue_pkt.inprocess_gang_priority =
+			convert_to_mes_priority_level(input->inprocess_gang_priority);
 	mes_add_queue_pkt.gang_global_priority_level =
 		convert_to_mes_priority_level(input->gang_global_priority_level);
 	mes_add_queue_pkt.doorbell_offset = input->doorbell_offset;
@@ -826,6 +835,26 @@ static int mes_v12_0_resume_gang(struct amdgpu_mes *mes,
 			offsetof(union MESAPI__RESUME, api_status));
 }
 
+static int mes_v12_0_change_gang_priority(struct amdgpu_mes *mes,
+					  struct mes_change_gang_priority_input *input)
+{
+	union MESAPI__CHANGE_GANG_PRIORITY_LEVEL packet = {};
+
+	packet.header.type = MES_API_TYPE_SCHEDULER;
+	packet.header.opcode = MES_SCH_API_CHANGE_GANG_PRORITY;
+	packet.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+	packet.inprocess_gang_priority = input->raw_inprocess_priority ?
+		input->inprocess_gang_priority : AMDGPU_MES_PRIORITY_LEVEL_NORMAL;
+	packet.gang_global_priority_level = input->gang_global_priority_level;
+	packet.gang_quantum = input->gang_quantum;
+	packet.gang_context_addr = input->gang_context_addr;
+	packet.gang_context_array_index = input->gang_context_array_index;
+
+	return mes_v12_0_submit_pkt_and_poll_completion(mes, AMDGPU_MES_SCHED_PIPE,
+			&packet, sizeof(packet),
+			offsetof(union MESAPI__CHANGE_GANG_PRIORITY_LEVEL, api_status));
+}
+
 static int mes_v12_0_query_sched_status(struct amdgpu_mes *mes, int pipe)
 {
 	union MESAPI__QUERY_MES_STATUS mes_status_pkt;
@@ -1155,7 +1184,7 @@ static int mes_v12_0_detect_and_reset_hung_queues(struct amdgpu_mes *mes,
 	mes_reset_queue_pkt.queue_type =
 		convert_to_mes_queue_type(input->queue_type);
 	mes_reset_queue_pkt.doorbell_offset_addr =
-		mes->hung_queue_db_array_gpu_addr[0];
+		mes->hung_queue_db_array_gpu_addr;
 
 	if (input->detect_only)
 		mes_reset_queue_pkt.hang_detect_only = 1;
@@ -1203,9 +1232,14 @@ static int mes_v12_0_inv_tlbs_pasid(struct amdgpu_mes *mes,
 	if (ret < 0)
 		return -EINVAL;
 	mes_inv_tlbs.invalidate_tlbs.hub_id = ret;
-	return mes_v12_0_submit_pkt_and_poll_completion(mes, AMDGPU_MES_KIQ_PIPE,
+	ret = mes_v12_0_submit_pkt_and_poll_completion(mes, AMDGPU_MES_KIQ_PIPE,
 			&mes_inv_tlbs, sizeof(mes_inv_tlbs),
 			offsetof(union MESAPI__INV_TLBS, api_status));
+	if (ret)
+		dev_err(mes->adev->dev,
+			"MES TLB invalidation failed for PASID %u hub %u flush type %u: %d\n",
+			input->pasid, input->hub_id, input->flush_type, ret);
+	return ret;
 
 }
 
@@ -1216,6 +1250,7 @@ static const struct amdgpu_mes_funcs mes_v12_0_funcs = {
 	.unmap_legacy_queue = mes_v12_0_unmap_legacy_queue,
 	.suspend_gang = mes_v12_0_suspend_gang,
 	.resume_gang = mes_v12_0_resume_gang,
+	.change_gang_priority = mes_v12_0_change_gang_priority,
 	.misc_op = mes_v12_0_misc_op,
 	.reset_hw_queue = mes_v12_0_reset_hw_queue,
 	.invalidate_tlbs_pasid = mes_v12_0_inv_tlbs_pasid,
@@ -1308,6 +1343,17 @@ static void mes_v12_0_enable(struct amdgpu_device *adev, bool enable)
 	uint32_t pipe, data = 0;
 
 	if (enable) {
+		/*
+		 * The event-log/MSCRATCH region is only zeroed once at sw_init.
+		 * On the resume path (hw_init without sw_init) it still holds the
+		 * previous session's data, so the MES firmware walks stale
+		 * pointers on activation and triggers a CPC page fault. Re-clear
+		 * it before unhalting MES.
+		 */
+		if (amdgpu_mes_log_enable && adev->mes.event_log_cpu_addr)
+			memset(adev->mes.event_log_cpu_addr, 0,
+			       adev->mes.event_log_size);
+
 		mutex_lock(&adev->srbm_mutex);
 		for (pipe = 0; pipe < AMDGPU_MAX_MES_PIPES; pipe++) {
 			soc24_grbm_select(adev, 3, pipe, 0, 0);

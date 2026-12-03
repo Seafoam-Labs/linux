@@ -808,6 +808,9 @@ static enum dc_pixel_format convert_pixel_format_to_dalsurface(
 	case SURFACE_PIXEL_FORMAT_GRPH_ABGR8888:
 		dal_pixel_format = PIXEL_FORMAT_ARGB8888;
 		break;
+	case SURFACE_PIXEL_FORMAT_GRPH_RGBA8888:
+		dal_pixel_format = PIXEL_FORMAT_ARGB8888;
+		break;
 	case SURFACE_PIXEL_FORMAT_GRPH_ARGB2101010:
 		dal_pixel_format = PIXEL_FORMAT_ARGB2101010;
 		break;
@@ -4886,6 +4889,11 @@ static void set_avi_info_frame(
 	unsigned int rid = pipe_ctx->stream->timing.rid;
 	unsigned int fr_ind = pipe_ctx->stream->timing.fr_index;
 	enum dc_timing_3d_format format;
+	const struct dc_info_packet *vsp = &stream->vsp_infopacket;
+	bool hf_vsif = vsp->valid &&
+		vsp->hb0 == DC_HDMI_INFOFRAME_TYPE_VENDOR && vsp->hb2 >= 5 &&
+		vsp->sb[1] == 0xd8 && vsp->sb[2] == 0x5d &&
+		vsp->sb[3] == 0xc4;
 
 	if (stream->avi_infopacket.valid) {
 		*info_packet = stream->avi_infopacket;
@@ -5041,8 +5049,8 @@ static void set_avi_info_frame(
 		vic = 0;
 	format = stream->timing.timing_3d_format;
 	/*todo, add 3DStereo support*/
-	if (format != TIMING_3D_FORMAT_NONE) {
-		// Based on HDMI specs hdmi vic needs to be converted to cea vic when 3D is enabled
+	if (format != TIMING_3D_FORMAT_NONE || hf_vsif) {
+		/* HF-VSIF replaces H14b-VSIF, so signal legacy modes through AVI. */
 		switch (pipe_ctx->stream->timing.hdmi_vic) {
 		case 1:
 			vic = 95;
@@ -5689,6 +5697,7 @@ unsigned int resource_pixel_format_to_bpp(enum surface_pixel_format format)
 		return 16;
 	case SURFACE_PIXEL_FORMAT_GRPH_ARGB8888:
 	case SURFACE_PIXEL_FORMAT_GRPH_ABGR8888:
+	case SURFACE_PIXEL_FORMAT_GRPH_RGBA8888:
 	case SURFACE_PIXEL_FORMAT_GRPH_ARGB2101010:
 	case SURFACE_PIXEL_FORMAT_GRPH_ABGR2101010:
 	case SURFACE_PIXEL_FORMAT_GRPH_ABGR2101010_XR_BIAS:

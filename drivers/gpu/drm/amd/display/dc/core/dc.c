@@ -444,6 +444,21 @@ static bool set_long_vtotal(struct dc *dc, struct dc_stream_state *stream, struc
 	return false;
 }
 
+/* A hardware re-init resets the OTG DRR registers while stream->adjust keeps the
+ * pre-reset values, so those values represent has to be marked stale.
+ */
+static void invalidate_drr_adjust(struct dc *dc)
+{
+	int i;
+
+	if (!dc->current_state)
+		return;
+
+	for (i = 0; i < dc->current_state->stream_count; i++)
+		if (dc->current_state->streams[i])
+			dc->current_state->streams[i]->adjust.timing_adjust_pending = true;
+}
+
 /**
  * dc_stream_get_last_used_drr_vtotal - Looks up the pipe context of
  * dc_stream_state and gets the last VTOTAL used by DRR (Dynamic Refresh Rate)
@@ -1020,6 +1035,8 @@ static bool dc_construct_ctx(struct dc *dc,
 
 	dc_ctx->perf_trace = dc_perf_trace_create();
 	if (!dc_ctx->perf_trace) {
+		kfree(dc_ctx->logger);
+		dc->dml.logger = NULL;
 		kfree(dc_ctx);
 		ASSERT_CRITICAL(false);
 		return false;
@@ -1333,6 +1350,10 @@ bool dc_stream_adjust_vmin_vmax(struct dc *dc,
 		struct dc_crtc_timing_adjust *adjust)
 {
 	int i;
+	bool drr_unchanged;
+	bool exceeds_max_v_total = dc->caps.max_v_total != 0 &&
+			(adjust->v_total_max > dc->caps.max_v_total ||
+			 adjust->v_total_min > dc->caps.max_v_total);
 
 	/*
 	 * Don't adjust DRR while there's bandwidth optimizations pending to
@@ -1347,6 +1368,25 @@ bool dc_stream_adjust_vmin_vmax(struct dc *dc,
 		}
 	}
 
+	/* timing_adjust_pending tracks whether stream->adjust still describes the
+	 * OTG, so a cleared flag plus matching values means hw is already current.
+	 */
+	drr_unchanged = !stream->adjust.timing_adjust_pending &&
+			stream->adjust.v_total_min == adjust->v_total_min &&
+			stream->adjust.v_total_max == adjust->v_total_max &&
+			stream->adjust.v_total_mid == adjust->v_total_mid &&
+			stream->adjust.v_total_mid_frame_num == adjust->v_total_mid_frame_num &&
+			stream->adjust.allow_otg_v_count_halt == adjust->allow_otg_v_count_halt;
+
+	if (drr_unchanged)
+		return true;
+
+	/* leave stream->adjust describing the OTG rather than latching
+	 * a pending adjustment that no later call can ever clear.
+	 */
+	if (exceeds_max_v_total && !adjust->allow_otg_v_count_halt)
+		return false;
+
 	dc_exit_ips_for_hw_access(dc);
 
 	stream->adjust.v_total_max = adjust->v_total_max;
@@ -1354,14 +1394,15 @@ bool dc_stream_adjust_vmin_vmax(struct dc *dc,
 	stream->adjust.v_total_mid_frame_num = adjust->v_total_mid_frame_num;
 	stream->adjust.v_total_min = adjust->v_total_min;
 	stream->adjust.allow_otg_v_count_halt = adjust->allow_otg_v_count_halt;
+	/* Only cleared once the new values have actually reached an OTG. */
+	stream->adjust.timing_adjust_pending = true;
 
-	if (dc->caps.max_v_total != 0 &&
-		(adjust->v_total_max > dc->caps.max_v_total || adjust->v_total_min > dc->caps.max_v_total)) {
-		stream->adjust.timing_adjust_pending = false;
-		if (adjust->allow_otg_v_count_halt)
-			return set_long_vtotal(dc, stream, adjust);
-		else
+	if (exceeds_max_v_total) {
+		if (!set_long_vtotal(dc, stream, adjust))
 			return false;
+
+		stream->adjust.timing_adjust_pending = false;
+		return true;
 	}
 
 	for (i = 0; i < MAX_PIPES; i++) {
@@ -2494,7 +2535,7 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 }
 
 static bool commit_minimal_transition_state(struct dc *dc,
-		struct dc_state *transition_base_context);
+		struct dc_state *transition_base_context, bool allow_missing_state);
 
 /**
  * dc_commit_streams - Commit current stream state
@@ -2570,7 +2611,7 @@ enum dc_status dc_commit_streams(struct dc *dc, struct dc_commit_streams_params 
 	}
 
 	if (handle_exit_odm2to1)
-		res = commit_minimal_transition_state(dc, dc->current_state);
+		res = commit_minimal_transition_state(dc, dc->current_state, false);
 
 	context = dc_state_create_current_copy(dc);
 	if (!context)
@@ -2597,9 +2638,8 @@ enum dc_status dc_commit_streams(struct dc *dc, struct dc_commit_streams_params 
 	 */
 	if (dc->hwss.is_pipe_topology_transition_seamless &&
 			!dc->hwss.is_pipe_topology_transition_seamless(dc, dc->current_state, context)) {
-		res = commit_minimal_transition_state(dc, context);
-		if (res != DC_OK) {
-			BREAK_TO_DEBUGGER();
+		if (!commit_minimal_transition_state(dc, context, true)) {
+			res = DC_ERROR_UNEXPECTED;
 			goto fail;
 		}
 	}
@@ -2730,6 +2770,8 @@ void dc_post_update_surfaces_to_stream(struct dc *dc)
 		TRACE_DCE_CLOCK_STATE(&context->bw_ctx.bw.dce);
 	else {
 		TRACE_DCN_CLOCK_STATE(&context->bw_ctx.bw.dcn.clk);
+
+		dc_exit_ips_for_hw_access(dc);
 
 		if (is_flip_pending_in_pipes(dc, context))
 			return;
@@ -5635,6 +5677,7 @@ static bool commit_minimal_transition_state_in_dc_update(struct dc *dc,
  *
  * @dc: Used to get the current state status
  * @transition_base_context: New transition state
+ * @allow_missing_state: Allow a validated target if no transition was built
  *
  * In some specific configurations, such as pipe split on multi-display with
  * MPO and/or Dynamic ODM, removing a plane may cause unsupported pipe
@@ -5649,7 +5692,7 @@ static bool commit_minimal_transition_state_in_dc_update(struct dc *dc,
  * Return false if something is wrong in the transition state.
  */
 static bool commit_minimal_transition_state(struct dc *dc,
-		struct dc_state *transition_base_context)
+		struct dc_state *transition_base_context, bool allow_missing_state)
 {
 	struct dc_state *transition_context;
 	struct pipe_split_policy_backup policy;
@@ -5712,6 +5755,13 @@ static bool commit_minimal_transition_state(struct dc *dc,
 	dc_state_retain(transition_base_context);
 	transition_context = create_minimal_transition_state(dc,
 			transition_base_context, &policy);
+	if (!transition_context && allow_missing_state) {
+		/* The target was already validated and no hardware was programmed. */
+		dc_state_release(transition_base_context);
+		DC_LOG_WARNING("%s: minimal transition unavailable; committing target\n",
+			       __func__);
+		return true;
+	}
 	if (transition_context) {
 		ret = dc_commit_state_no_check(dc, transition_context);
 		release_minimal_transition_state(dc, transition_context, transition_base_context, &policy);
@@ -5973,7 +6023,7 @@ static bool update_planes_and_stream_v2(struct dc *dc,
 
 	/* on plane addition, minimal state is the current one */
 	if (force_minimal_pipe_splitting && is_plane_addition &&
-		!commit_minimal_transition_state(dc, dc->current_state))
+		!commit_minimal_transition_state(dc, dc->current_state, false))
 		return false;
 
 	if (!update_planes_and_stream_state(
@@ -5988,7 +6038,7 @@ static bool update_planes_and_stream_v2(struct dc *dc,
 
 	/* on plane removal, minimal state is the new one */
 	if (force_minimal_pipe_splitting && !is_plane_addition) {
-		if (!commit_minimal_transition_state(dc, context)) {
+		if (!commit_minimal_transition_state(dc, context, false)) {
 			dc_state_release(context);
 			return false;
 		}
@@ -6520,6 +6570,8 @@ void dc_set_power_state(struct dc *dc, enum dc_acpi_cm_power_state power_state)
 
 		dc->hwss.init_hw(dc);
 
+		invalidate_drr_adjust(dc);
+
 		if (dc->hwss.init_sys_ctx != NULL &&
 			dc->vm_pa_config.valid) {
 			dc->hwss.init_sys_ctx(dc->hwseq, dc, &dc->vm_pa_config);
@@ -6739,6 +6791,27 @@ void dc_lock_memory_clock_frequency(struct dc *dc)
 
 	if (dc->clk_mgr->funcs->set_hard_max_memclk)
 		dc->clk_mgr->funcs->set_hard_max_memclk(dc->clk_mgr);
+}
+
+/*
+ * Re-read the memclk DPM levels from PMFW (e.g. after an overdrive change),
+ * refresh the bounding box and WM ranges, and re-apply the UCLK hard min/max
+ * for the current mode. Returns the new max memclk in MHz, 0 if unsupported.
+ */
+unsigned int dc_refresh_memclk_states(struct dc *dc)
+{
+	if (!dc->clk_mgr || !dc->clk_mgr->bw_params ||
+	    !dc->clk_mgr->funcs->get_memclk_states_from_smu)
+		return 0;
+
+	dc_exit_ips_for_hw_access(dc);
+
+	dc_lock_memory_clock_frequency(dc);
+
+	if (dc->clk_mgr->funcs->notify_wm_ranges)
+		dc->clk_mgr->funcs->notify_wm_ranges(dc->clk_mgr);
+
+	return dc->clk_mgr->bw_params->max_memclk_mhz;
 }
 
 static void blank_and_force_memclk(struct dc *dc, bool apply, unsigned int memclk_mhz)
