@@ -52,7 +52,7 @@
 #define SCHED_POC_SELECTOR_AUTHOR   "Masahito Suzuki"
 #define SCHED_POC_SELECTOR_PROGNAME "Piece-Of-Cake (POC) CPU Selector"
 
-#define SCHED_POC_SELECTOR_VERSION  "3.0.1"
+#define SCHED_POC_SELECTOR_VERSION  "3.0.2"
 
 /**************************************************************
  * Static keys:
@@ -919,7 +919,8 @@ void poc_commit_cpu(int cpu)
 {
 	struct sched_domain_shared *sd_share;
 
-	sd_share = rcu_dereference(per_cpu(sd_llc_shared, cpu));
+	sd_share = rcu_dereference_check(per_cpu(sd_llc_shared, cpu),
+					 rcu_read_lock_any_held());
 	if (sd_share && sd_share->poc_fast_eligible)
 		poc_commit_selection(cpu, sd_share);
 }
@@ -2080,26 +2081,16 @@ late_initcall(sched_poc_status_init);
  * WF_SYNC honesty: wakeup-time hooks, called from fair.c:
  */
 
-/* current's own CPU time now, without the rq lock */
-static inline u64 poc_curr_exec(struct rq *rq)
-{
-	struct sched_entity *se = &current->se;
-	u64 now = READ_ONCE(rq->clock_task) + (local_clock() - READ_ONCE(rq->clock));
-	s64 delta = (s64)(now - se->exec_start);
-
-	return se->sum_exec_runtime + (delta > 0 ? delta : 0);
-}
-
 /*
  * current issues a WF_SYNC wake.  A pending one less than POC_SYNC_LIE_NS
  * ago can still be kept by sleeping soon: this wake joins it, and both
  * are resolved together by the earlier mark.  An older one is a lie
  * already, as current has not slept; this wake then starts a new mark.
  */
-static inline void poc_sync_note_wake(struct rq *rq)
+static inline void poc_sync_note_wake(void)
 {
 	struct poc_sync *ps = &current->poc_sync;
-	u64 now = poc_curr_exec(rq);
+	u64 now = local_clock();
 
 	if (ps->mark) {
 		if (now - (ps->mark - 1) <= POC_SYNC_LIE_NS) {
@@ -2158,7 +2149,8 @@ static __always_inline int poc_select_idle_sibling(struct task_struct *p,
 						   int recent)
 {
 	struct sched_domain_shared *sd_share =
-		rcu_dereference(per_cpu(sd_llc_shared, target));
+		rcu_dereference_check(per_cpu(sd_llc_shared, target),
+				      rcu_read_lock_any_held());
 
 	if (static_branch_likely(&poc_selector_active)
 			&& !sched_asym_cpucap_active()
@@ -2194,13 +2186,12 @@ static __always_inline int poc_last_resort(int prev, int target)
 /* the fast path of select_task_rq_fair() with POC active */
 static int poc_select_wake_cpu(struct task_struct *p, int prev, int target, int sync)
 {
-	int cpu = smp_processor_id();
 	bool learn = sync && in_task() && current->sched_class == &fair_sched_class;
 	u8 verdict = POC_SYNC_NO;
 	int new_cpu;
 
 	if (learn) {
-		poc_sync_note_wake(cpu_rq(cpu));
+		poc_sync_note_wake();
 		__this_cpu_write(poc_sync_noted, p);
 		verdict = poc_sync_decide(p, prev, target);
 	}
@@ -2243,7 +2234,7 @@ static bool poc_sync_wakee_waits(struct rq *rq, struct task_struct *curr,
 	    !static_branch_likely(&poc_selector_active))
 		return false;
 	if (__this_cpu_read(poc_sync_noted) != p)
-		poc_sync_note_wake(rq);
+		poc_sync_note_wake();
 	__this_cpu_write(poc_sync_noted, NULL);
 	if (static_branch_likely(&sched_poc_waker_yield) &&
 	    poc_sync_waker_trusted(curr) &&
