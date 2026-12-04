@@ -8430,7 +8430,7 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 
 #ifdef CONFIG_SCHED_POC_SELECTOR
 	if (flags & DEQUEUE_SLEEP)
-		poc_sync_note_sleep(rq, p);
+		poc_sync_note_sleep(p);
 #endif
 	if (!p->se.sched_delayed)
 		util_est_dequeue(&rq->cfs, p);

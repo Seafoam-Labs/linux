@@ -21,8 +21,9 @@
  * the wakee then waits behind a waker that keeps running.
  *
  * Each task therefore remembers its last 16 sync wakes.  One was honest if the
- * waker slept after burning at most POC_SYNC_LIE_NS of its own CPU time, and a
- * lie once it burned more without sleeping.  Sync wakes issued within that
+ * waker slept after at most POC_SYNC_LIE_NS more on a CPU, and a lie once it
+ * stayed on for longer without sleeping.  Time switched out does not count;
+ * interrupts taken meanwhile do.  Sync wakes issued within that
  * window of a pending one join it and are resolved with it, by the time from
  * the first: a waker that wakes several tasks back to back and then sleeps
  * kept its promise, one that then keeps running broke it.
@@ -105,7 +106,7 @@ static inline bool poc_sync_wakee_trusted(struct task_struct *p)
 	return !p->poc_sync.sampled || poc_sync_waker_trusted(p);
 }
 
-/* @t's pending sync wake is resolved: @t ran @ran ns of its own CPU after it */
+/* @t's pending sync wake is resolved: @t spent @ran ns on a CPU after it */
 static inline void poc_sync_resolve(struct task_struct *t, u64 ran)
 {
 	struct poc_sync *ps = &t->poc_sync;
@@ -126,18 +127,14 @@ static inline void poc_sync_resolve(struct task_struct *t, u64 ran)
 }
 
 /* @p is going to sleep */
-static inline void poc_sync_note_sleep(struct rq *rq, struct task_struct *p)
+static inline void poc_sync_note_sleep(struct task_struct *p)
 {
-	struct sched_entity *se = &p->se;
-	u64 exec = se->sum_exec_runtime;
+	u64 ran = p->poc_sync.mark - 1;
 
 	if (!p->poc_sync.mark)
 		return;
-	/* read-only: leave update_curr() to whoever else needs it */
-	if (cfs_rq_of(se)->curr == se) {
-		s64 delta = (s64)(rq_clock_task(rq) - se->exec_start);
-
-		exec += delta > 0 ? delta : 0;
-	}
-	poc_sync_resolve(p, exec - (p->poc_sync.mark - 1));
+	/* still on this CPU: mark - 1 is a start time, see poc_sync_flip() */
+	if (p == current)
+		ran = local_clock() - ran;
+	poc_sync_resolve(p, ran);
 }

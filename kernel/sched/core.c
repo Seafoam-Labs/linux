@@ -7271,6 +7271,9 @@ keep_resched:
 		 * changes to task_struct made by pick_next_task().
 		 */
 		RCU_INIT_POINTER(rq->curr, next);
+#ifdef CONFIG_SCHED_POC_SELECTOR
+		poc_sync_note_switch(prev, next);
+#endif
 
 		/*
 		 * The membarrier system call requires each architecture
