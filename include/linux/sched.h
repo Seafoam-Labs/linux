@@ -817,7 +817,7 @@ struct wake_q_node {
 #ifdef CONFIG_SCHED_POC_SELECTOR
 /* Learned WF_SYNC honesty of a waker, see kernel/sched/fair.c */
 struct poc_sync {
-	u64				mark;		/* own exec at the pending sync wake + 1, 0 = none */
+	u64				mark;		/* times the pending sync wake, see poc_sync_flip() */
 	u16				hist;		/* last 16 resolved sync wakes, bit = 1: a lie */
 	u16				chain;		/* same 16, bit = 1: more sync wakes joined it */
 	u8				lie_log2;	/* log2 of how long a lie ran on, in ns, rounded up */

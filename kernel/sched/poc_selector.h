@@ -11,6 +11,8 @@
 #define _KERNEL_SCHED_POC_SELECTOR_H
 
 #ifdef CONFIG_SCHED_POC_SELECTOR
+#include <linux/sched/clock.h>
+
 extern struct static_key_true poc_selector_active;
 #ifdef CONFIG_SCHED_CLASS_EXT
 extern void poc_notify_scx(bool scx_active);
@@ -25,6 +27,35 @@ extern struct static_key_false sched_poc_target_sticky;
 extern struct static_key_true sched_poc_packed;
 extern void __set_cpu_idle_state_poc(int cpu, int state);
 extern struct static_key_true sched_poc_waker_yield;
+
+/*
+ * A pending sync wake is timed by how long its waker has been on a CPU since.
+ * While the waker runs, mark - 1 is the local_clock() at which that time would
+ * have started had it never been switched out; while it is switched out,
+ * mark - 1 is the time collected so far.  0 means no pending wake.  Either
+ * form turns into the other by subtracting it from local_clock(), so nothing
+ * is ever compared across CPUs.
+ */
+static __always_inline u64 poc_sync_flip(u64 mark, u64 now)
+{
+	return now - (mark - 1) + 1;
+}
+
+/* the CPU goes from @prev to @next; the rq is locked and interrupts are off */
+static __always_inline void poc_sync_note_switch(struct task_struct *prev,
+						 struct task_struct *next)
+{
+	u64 now;
+
+	if (likely(!(prev->poc_sync.mark | next->poc_sync.mark)))
+		return;
+	now = local_clock();
+	if (prev->poc_sync.mark)
+		prev->poc_sync.mark = poc_sync_flip(prev->poc_sync.mark, now);
+	if (next->poc_sync.mark)
+		next->poc_sync.mark = poc_sync_flip(next->poc_sync.mark, now);
+}
+
 void poc_aggregate(struct sched_domain_shared *sd_share);
 void poc_commit_cpu(int cpu);
 extern unsigned int poc_pull_budget;
