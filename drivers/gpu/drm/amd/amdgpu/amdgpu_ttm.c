@@ -1403,6 +1403,7 @@ bool amdgpu_ttm_tt_affect_userptr(struct ttm_tt *ttm, unsigned long start,
 	return true;
 }
 
+#if IS_ENABLED(CONFIG_HMM_MIRROR)
 /*
  * amdgpu_ttm_tt_is_userptr - Have the pages backing by userptr?
  */
@@ -1415,6 +1416,7 @@ bool amdgpu_ttm_tt_is_userptr(struct ttm_tt *ttm)
 
 	return true;
 }
+#endif
 
 /*
  * amdgpu_ttm_tt_is_readonly - Is the ttm_tt object read only?
