@@ -304,6 +304,16 @@ struct amdgpu_vm_update_params {
 	struct amdgpu_job *job;
 
 	/**
+	 * @k_job_id: original job identifier for every submission in this context
+	 */
+	u64 k_job_id;
+
+	/**
+	 * @last_fence: completion of the last SDMA job submitted by this update
+	 */
+	struct dma_fence *last_fence;
+
+	/**
 	 * @num_dw_left: number of dw left for the IB
 	 */
 	unsigned int num_dw_left;
@@ -328,7 +338,7 @@ struct amdgpu_vm_update_params {
 struct amdgpu_vm_update_funcs {
 	int (*map_table)(struct amdgpu_bo_vm *bo);
 	int (*prepare)(struct amdgpu_vm_update_params *p,
-		       struct amdgpu_sync *sync, u64 k_job_id);
+		       struct amdgpu_sync *sync);
 	int (*update)(struct amdgpu_vm_update_params *p,
 		      struct amdgpu_bo_vm *bo, uint64_t pe, uint64_t addr,
 		      unsigned count, uint32_t incr, uint64_t flags);
@@ -350,6 +360,13 @@ struct amdgpu_mem_stats {
 
 	/* buffers that requested this placement but are currently evicted */
 	uint64_t evicted;
+};
+
+struct amdgpu_vm_batch_state;
+
+struct amdgpu_vm_batch_entry {
+	struct list_head node;
+	struct dma_fence *fence;
 };
 
 struct amdgpu_vm {
@@ -375,6 +392,7 @@ struct amdgpu_vm {
 	 * root PD
 	 */
 	struct amdgpu_vm_bo_status	always_valid;
+	bool				sort_evicted;
 
 	/*
 	 * The following lists contain amdgpu_vm_bo_base objects for BOs which
@@ -392,10 +410,15 @@ struct amdgpu_vm {
 	 * but not updated in the PTs
 	 */
 	struct list_head	freed;
+	/* Retired mappings whose accesses were completed by userspace. */
+	struct list_head	freed_explicit;
 
 	/* contains the page directory */
 	struct amdgpu_vm_bo_base     root;
 	struct dma_fence	*last_update;
+	/* Explicit native binds, kept separate from maintenance dependencies. */
+	struct dma_fence	*last_bind;
+	struct amdgpu_vm_batch_state *batch_state;
 
 	/* Scheduler entities for page table updates */
 	struct drm_sched_entity	immediate;
@@ -403,7 +426,9 @@ struct amdgpu_vm {
 
 	/* Last TLB seq/fence */
 	atomic64_t		tlb_seq;
-	struct dma_fence	*last_seq_flush;
+	/* Explicit bind completions can advance outside eviction_lock. */
+	atomic64_t		completed_bind_seq;
+	struct dma_fence __rcu	*last_seq_flush;
 	atomic64_t		kfd_last_flushed_seq;
 	uint64_t		tlb_fence_context;
 	struct dma_fence	*last_tlb_inv;
@@ -500,13 +525,22 @@ void amdgpu_vm_manager_fini(struct amdgpu_device *adev);
 
 long amdgpu_vm_wait_idle(struct amdgpu_vm *vm, long timeout);
 int amdgpu_vm_init(struct amdgpu_device *adev, struct amdgpu_vm *vm, int32_t xcp_id);
+int amdgpu_vm_enable_tlb_fences(struct amdgpu_device *adev, struct amdgpu_vm *vm);
 int amdgpu_vm_make_compute(struct amdgpu_device *adev, struct amdgpu_vm *vm);
 void amdgpu_vm_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm);
 int amdgpu_vm_lock_pd(struct amdgpu_vm *vm, struct drm_exec *exec,
 		      unsigned int num_fences);
 int amdgpu_vm_lock_individual(struct amdgpu_vm *vm, struct drm_exec *exec,
-			      unsigned int num_fences);
+			      unsigned int num_fences,
+			      struct amdgpu_bo ***bos, unsigned long *num_bos);
 bool amdgpu_vm_ready(struct amdgpu_vm *vm);
+int amdgpu_vm_batch_prepare(struct amdgpu_vm *vm);
+int amdgpu_vm_batch_status(struct amdgpu_vm *vm);
+void amdgpu_vm_batch_error(struct amdgpu_vm *vm);
+void amdgpu_vm_batch_track(struct amdgpu_vm *vm,
+			   struct amdgpu_vm_batch_entry *entry,
+			   struct dma_fence *fence);
+
 uint64_t amdgpu_vm_generation(struct amdgpu_device *adev, struct amdgpu_vm *vm);
 int amdgpu_vm_validate(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 		       struct ww_acquire_ctx *ticket,
@@ -520,6 +554,9 @@ int amdgpu_vm_update_pdes(struct amdgpu_device *adev,
 int amdgpu_vm_clear_freed(struct amdgpu_device *adev,
 			  struct amdgpu_vm *vm,
 			  struct dma_fence **fence);
+int amdgpu_vm_clear_freed_list(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+			     struct list_head *freed, enum amdgpu_sync_mode mode,
+			     struct dma_fence **fence);
 int amdgpu_vm_handle_moved(struct amdgpu_device *adev,
 			   struct amdgpu_vm *vm,
 			   struct ww_acquire_ctx *ticket);
@@ -539,6 +576,11 @@ int amdgpu_vm_update_range(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 int amdgpu_vm_bo_update(struct amdgpu_device *adev,
 			struct amdgpu_bo_va *bo_va,
 			bool clear);
+bool amdgpu_vm_range_is_private(struct amdgpu_vm *vm, u64 start, u64 last);
+bool amdgpu_vm_skip_prt_clears(struct amdgpu_device *adev,
+		struct amdgpu_vm *vm, struct xarray *bos, struct list_head *freed);
+int amdgpu_vm_bo_update_batch(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+			      struct xarray *bos, bool flush_tlb);
 bool amdgpu_vm_evictable(struct amdgpu_bo *bo);
 void amdgpu_vm_bo_invalidate(struct amdgpu_bo *bo, bool evicted);
 void amdgpu_vm_update_stats(struct amdgpu_vm_bo_base *base,
@@ -560,9 +602,24 @@ int amdgpu_vm_bo_replace_map(struct amdgpu_device *adev,
 			     struct amdgpu_bo_va *bo_va,
 			     uint64_t addr, uint64_t offset,
 			     uint64_t size, uint32_t flags);
+int amdgpu_vm_verify_parameters(struct amdgpu_device *adev, struct amdgpu_bo *bo,
+			       uint64_t addr, uint64_t offset, uint64_t size);
+int amdgpu_vm_bo_map_validate(struct amdgpu_vm *vm, uint64_t saddr, uint64_t size);
+void amdgpu_vm_bo_map_prealloc(struct amdgpu_device *adev,
+		struct amdgpu_bo_va *bo_va, uint64_t saddr, uint64_t offset,
+		uint64_t size, uint32_t flags, struct amdgpu_bo_va_mapping *mapping);
+void amdgpu_vm_bo_replace_map_prealloc(struct amdgpu_device *adev,
+		struct amdgpu_bo_va *bo_va, uint64_t addr, uint64_t offset,
+		uint64_t size, uint32_t flags, struct amdgpu_bo_va_mapping **maps,
+		struct list_head *freed, bool *explicit_sync);
 int amdgpu_vm_bo_unmap(struct amdgpu_device *adev,
 		       struct amdgpu_bo_va *bo_va,
-		       uint64_t addr);
+		       u64 addr, bool explicit_sync);
+void amdgpu_vm_bo_clear_mappings_prealloc(struct amdgpu_device *adev,
+		struct amdgpu_vm *vm, uint64_t saddr, uint64_t size,
+		struct amdgpu_bo_va_mapping *before,
+		struct amdgpu_bo_va_mapping *after,
+		struct list_head *freed, bool *explicit_sync);
 int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
 				struct amdgpu_vm *vm,
 				uint64_t saddr, uint64_t size);
@@ -625,33 +682,6 @@ int amdgpu_vm_pt_map_tables(struct amdgpu_device *adev, struct amdgpu_vm *vm);
 
 bool amdgpu_vm_is_bo_always_valid(struct amdgpu_vm *vm, struct amdgpu_bo *bo);
 
-/**
- * amdgpu_vm_tlb_seq - return tlb flush sequence number
- * @vm: the amdgpu_vm structure to query
- *
- * Returns the tlb flush sequence number which indicates that the VM TLBs needs
- * to be invalidated whenever the sequence number change.
- */
-static inline uint64_t amdgpu_vm_tlb_seq(struct amdgpu_vm *vm)
-{
-	unsigned long flags;
-	spinlock_t *lock;
-
-	/*
-	 * Workaround to stop racing between the fence signaling and handling
-	 * the cb. The lock is static after initially setting it up, just make
-	 * sure that the dma_fence structure isn't freed up.
-	 */
-	rcu_read_lock();
-	lock = dma_fence_spinlock(vm->last_seq_flush);
-	rcu_read_unlock();
-
-	spin_lock_irqsave(lock, flags);
-	spin_unlock_irqrestore(lock, flags);
-
-	return atomic64_read(&vm->tlb_seq);
-}
-
 /*
  * vm eviction_lock can be taken in MMU notifiers. Make sure no reclaim-FS
  * happens while holding this lock anywhere to prevent deadlocks when
@@ -683,10 +713,11 @@ void amdgpu_vm_update_fault_cache(struct amdgpu_device *adev,
 				  uint64_t addr,
 				  uint32_t status,
 				  unsigned int vmhub);
-void amdgpu_vm_tlb_fence_create(struct amdgpu_device *adev,
-				struct amdgpu_vm *vm,
-				struct dma_fence *dep,
-				struct dma_fence **fence);
+uint64_t amdgpu_vm_tlb_seq(struct amdgpu_vm *vm);
+int amdgpu_vm_tlb_fence_create(struct amdgpu_device *adev,
+			       struct amdgpu_vm *vm,
+			       struct dma_fence *dep,
+			       struct dma_fence **fence);
 void amdgpu_vm_print_task_info(struct amdgpu_device *adev,
 			       struct amdgpu_task_info *task_info);
 

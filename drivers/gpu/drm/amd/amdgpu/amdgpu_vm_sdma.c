@@ -38,9 +38,9 @@ static int amdgpu_vm_sdma_map_table(struct amdgpu_bo_vm *table)
 	return amdgpu_ttm_alloc_gart(&table->bo.tbo);
 }
 
-/* Allocate a new job for @count PTE updates */
+/* Allocate a job for @count PTE updates, growing to @min_dw when possible. */
 static int amdgpu_vm_sdma_alloc_job(struct amdgpu_vm_update_params *p,
-				    unsigned int count, u64 k_job_id)
+				    unsigned int count, unsigned int min_dw)
 {
 	enum amdgpu_ib_pool_type pool = p->immediate ? AMDGPU_IB_POOL_IMMEDIATE
 		: AMDGPU_IB_POOL_DELAYED;
@@ -53,10 +53,12 @@ static int amdgpu_vm_sdma_alloc_job(struct amdgpu_vm_update_params *p,
 	ndw = AMDGPU_VM_SDMA_MIN_NUM_DW;
 	if (p->pages_addr)
 		ndw += count * 2;
+	if (!p->immediate)
+		ndw = max(ndw, min_dw);
 	ndw = min(ndw, AMDGPU_VM_SDMA_MAX_NUM_DW);
 
 	r = amdgpu_job_alloc_with_ib(p->adev, entity, AMDGPU_FENCE_OWNER_VM,
-				     ndw * 4, pool, k_job_id, &p->job);
+				     ndw * 4, pool, p->k_job_id, &p->job);
 	if (r)
 		return r;
 
@@ -69,17 +71,16 @@ static int amdgpu_vm_sdma_alloc_job(struct amdgpu_vm_update_params *p,
  *
  * @p: see amdgpu_vm_update_params definition
  * @sync: amdgpu_sync object with fences to wait for
- * @k_job_id: identifier of the job, for tracing purpose
  *
  * Returns:
  * Negativ errno, 0 for success.
  */
 static int amdgpu_vm_sdma_prepare(struct amdgpu_vm_update_params *p,
-				  struct amdgpu_sync *sync, u64 k_job_id)
+				  struct amdgpu_sync *sync)
 {
 	int r;
 
-	r = amdgpu_vm_sdma_alloc_job(p, 0, k_job_id);
+	r = amdgpu_vm_sdma_alloc_job(p, 0, 0);
 	if (r)
 		return r;
 
@@ -90,37 +91,37 @@ static int amdgpu_vm_sdma_prepare(struct amdgpu_vm_update_params *p,
 	if (r) {
 		p->num_dw_left = 0;
 		amdgpu_job_free(p->job);
+		p->job = NULL;
 	}
 	return r;
 }
 
 /**
- * amdgpu_vm_sdma_commit - commit SDMA command submission
+ * amdgpu_vm_sdma_submit - submit the current SDMA job
  *
  * @p: see amdgpu_vm_update_params definition
- * @fence: resulting fence
- *
- * Returns:
- * Negativ errno, 0 for success.
  */
-static int amdgpu_vm_sdma_commit(struct amdgpu_vm_update_params *p,
-				 struct dma_fence **fence)
+static void amdgpu_vm_sdma_submit(struct amdgpu_vm_update_params *p)
 {
-	struct amdgpu_ib *ib = p->job->ibs;
-	struct amdgpu_ring *ring;
+	struct amdgpu_ring *ring =
+		container_of(p->vm->delayed.rq->sched, struct amdgpu_ring, sched);
+	struct amdgpu_ib *ib;
 	struct dma_fence *f;
 
-	ring = container_of(p->vm->delayed.rq->sched, struct amdgpu_ring,
-			    sched);
+	if (!p->job)
+		return;
 
-	WARN_ON(ib->length_dw == 0);
+	ib = p->job->ibs;
+	if (!ib->length_dw) {
+		amdgpu_job_free(p->job);
+		p->job = NULL;
+		return;
+	}
 	amdgpu_ring_pad_ib(ring, ib);
-
-	if (p->needs_flush)
-		atomic64_inc(&p->vm->tlb_seq);
 
 	WARN_ON(ib->length_dw > p->num_dw_left);
 	f = amdgpu_job_submit(p->job);
+	p->job = NULL;
 
 	if (p->unlocked) {
 		struct dma_fence *tmp = dma_fence_get(f);
@@ -132,16 +133,36 @@ static int amdgpu_vm_sdma_commit(struct amdgpu_vm_update_params *p,
 				   DMA_RESV_USAGE_BOOKKEEP);
 	}
 
-	if (fence && !p->immediate) {
+	dma_fence_put(p->last_fence);
+	p->last_fence = f;
+}
+
+/**
+ * amdgpu_vm_sdma_commit - complete SDMA command submission
+ *
+ * @p: see amdgpu_vm_update_params definition
+ * @fence: resulting fence, including work submitted before an update failed
+ *
+ * Returns:
+ * 0 for success.
+ */
+static int amdgpu_vm_sdma_commit(struct amdgpu_vm_update_params *p,
+				 struct dma_fence **fence)
+{
+	amdgpu_vm_sdma_submit(p);
+
+	if (fence && (!p->immediate || p->needs_flush) && p->last_fence) {
 		/*
 		 * Most hw generations now have a separate queue for page table
 		 * updates, but when the queue is shared with userspace we need
 		 * the extra CPU round trip to correctly flush the TLB.
 		 */
-		set_bit(DRM_SCHED_FENCE_DONT_PIPELINE, &f->flags);
-		swap(*fence, f);
+		if (!p->immediate)
+			set_bit(DRM_SCHED_FENCE_DONT_PIPELINE, &p->last_fence->flags);
+		swap(*fence, p->last_fence);
 	}
-	dma_fence_put(f);
+	dma_fence_put(p->last_fence);
+	p->last_fence = NULL;
 	return 0;
 }
 
@@ -245,12 +266,11 @@ static int amdgpu_vm_sdma_update(struct amdgpu_vm_update_params *p,
 		ndw -= p->job->ibs->length_dw;
 
 		if (ndw < 32) {
-			r = amdgpu_vm_sdma_commit(p, NULL);
-			if (r)
-				return r;
+			unsigned int size_dw = drm_suballoc_size(p->job->ibs->sa_bo) / 4;
 
-			r = amdgpu_vm_sdma_alloc_job(p, count,
-						     AMDGPU_KERNEL_JOB_ID_VM_UPDATE);
+			/* Submit before allocating another buffer from the shared pool. */
+			amdgpu_vm_sdma_submit(p);
+			r = amdgpu_vm_sdma_alloc_job(p, count, size_dw * 2);
 			if (r)
 				return r;
 

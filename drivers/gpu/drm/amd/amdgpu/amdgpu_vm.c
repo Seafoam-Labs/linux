@@ -27,7 +27,10 @@
  */
 
 #include <linux/dma-fence-array.h>
+#include <linux/dma-fence-chain.h>
+#include <linux/dma-fence-unwrap.h>
 #include <linux/interval_tree_generic.h>
+#include <linux/list_sort.h>
 #include <linux/idr.h>
 #include <linux/dma-buf.h>
 
@@ -105,21 +108,6 @@ struct amdgpu_prt_cb {
 	 * @adev: amdgpu device
 	 */
 	struct amdgpu_device *adev;
-
-	/**
-	 * @cb: callback
-	 */
-	struct dma_fence_cb cb;
-};
-
-/**
- * struct amdgpu_vm_tlb_seq_struct - Helper to increment the TLB flush sequence
- */
-struct amdgpu_vm_tlb_seq_struct {
-	/**
-	 * @vm: pointer to the amdgpu_vm structure to set the fence sequence on
-	 */
-	struct amdgpu_vm *vm;
 
 	/**
 	 * @cb: callback
@@ -208,6 +196,12 @@ static void amdgpu_vm_bo_evicted(struct amdgpu_vm_bo_base *vm_bo)
 	lists = amdgpu_vm_bo_lock_lists(vm_bo);
 	vm_bo->moved = true;
 	list_move(&vm_bo->vm_status, &lists->evicted);
+	/* Moving to the head can only introduce an inversion at the new head. */
+	if (lists == &vm_bo->vm->always_valid &&
+	    !list_is_last(&vm_bo->vm_status, &lists->evicted) &&
+	    vm_bo->bo->vm_priority_offset <
+	    list_next_entry(vm_bo, vm_status)->bo->vm_priority_offset)
+		vm_bo->vm->sort_evicted = true;
 	amdgpu_vm_bo_unlock_lists(vm_bo);
 }
 /**
@@ -228,7 +222,7 @@ static void amdgpu_vm_bo_needs_update(struct amdgpu_vm_bo_base *vm_bo)
 	 * idle state.
 	 */
 	lists = amdgpu_vm_bo_lock_lists(vm_bo);
-	if (bo && bo->tbo.type == ttm_bo_type_kernel && !bo->parent) {
+	if (bo == vm_bo->vm->root.bo) {
 		vm_bo->moved = false;
 		list_move(&vm_bo->vm_status, &lists->idle);
 	} else {
@@ -460,49 +454,80 @@ void amdgpu_vm_bo_base_init(struct amdgpu_vm_bo_base *base,
 int amdgpu_vm_lock_pd(struct amdgpu_vm *vm, struct drm_exec *exec,
 		      unsigned int num_fences)
 {
-	/* We need at least two fences for the VM PD/PT updates */
+	/*
+	 * One fence slot for clearing newly allocated PDs/PTs and PDE/PTE updates,
+	 * another fence slots for TLB invalidation fences, TTM_NUM_MOVE_FENCES
+	 * for validating PDs/PTs after eviction plus anything the caller requested.
+	 */
 	return drm_exec_prepare_obj(exec, &vm->root.bo->tbo.base,
-				    2 + num_fences);
+				    2 + TTM_NUM_MOVE_FENCES + num_fences);
 }
 
 /**
- * amdgpu_vm_lock_individual - lock all BOs on the individual idle list
- * @vm: vm providing the BOs
+ * amdgpu_vm_lock_individual - snapshot and lock all individually reserved BOs
+ * @vm: vm providing the BOs, with its root PD reserved
  * @exec: drm execution context
  * @num_fences: number of extra fences to reserve
+ * @bos: returned snapshot, with a reference to each BO
+ * @num_bos: number of BOs in the returned snapshot
  *
- * Lock the BOs on the individual idle list in the DRM execution context.
+ * MMU notifiers can move userptr BOs between state lists without reserving
+ * them. Snapshot all three lists under individual_lock, then reserve the BOs
+ * without retaining a cursor into those lists. The root PD reservation keeps
+ * the set of BOs unchanged while the snapshot storage is allocated.
+ *
+ * On success the caller must drop the BO references and kvfree() the snapshot.
+ * On failure the output arguments are unchanged.
  */
 int amdgpu_vm_lock_individual(struct amdgpu_vm *vm, struct drm_exec *exec,
-			      unsigned int num_fences)
+			      unsigned int num_fences,
+			      struct amdgpu_bo ***bos, unsigned long *num_bos)
 {
-	struct list_head *prev = &vm->individual.idle;
-	struct amdgpu_bo_va *bo_va;
-	struct amdgpu_bo *bo;
+	struct list_head *lists[] = {
+		&vm->individual.idle,
+		&vm->individual.needs_update,
+		&vm->individual.evicted,
+	};
+	struct amdgpu_vm_bo_base *base;
+	struct amdgpu_bo **snapshot;
+	unsigned long count = 0, i;
+	unsigned int list;
 	int ret;
 
-	/* We can only trust prev->next while holding the lock */
+	amdgpu_vm_assert_locked(vm);
 	spin_lock(&vm->individual_lock);
-	while (!list_is_head(prev->next, &vm->individual.idle)) {
-		bo_va = list_entry(prev->next, typeof(*bo_va), base.vm_status);
-
-		bo = bo_va->base.bo;
-		if (bo) {
-			amdgpu_bo_ref(bo);
-			spin_unlock(&vm->individual_lock);
-
-			ret = drm_exec_prepare_obj(exec, &bo->tbo.base, num_fences);
-			amdgpu_bo_unref(&bo);
-			if (unlikely(ret))
-				return ret;
-
-			spin_lock(&vm->individual_lock);
-		}
-		prev = prev->next;
-	}
+	for (list = 0; list < ARRAY_SIZE(lists); list++)
+		list_for_each_entry(base, lists[list], vm_status)
+			count++;
 	spin_unlock(&vm->individual_lock);
 
+	snapshot = kvmalloc_array(count, sizeof(*snapshot), GFP_KERNEL);
+	if (!snapshot && count)
+		return -ENOMEM;
+
+	i = 0;
+	spin_lock(&vm->individual_lock);
+	for (list = 0; list < ARRAY_SIZE(lists); list++)
+		list_for_each_entry(base, lists[list], vm_status)
+			snapshot[i++] = amdgpu_bo_ref(base->bo);
+	spin_unlock(&vm->individual_lock);
+
+	for (i = 0; i < count; i++) {
+		ret = drm_exec_prepare_obj(exec, &snapshot[i]->tbo.base,
+					   num_fences);
+		if (ret)
+			goto error;
+	}
+
+	*bos = snapshot;
+	*num_bos = count;
 	return 0;
+
+error:
+	for (i = 0; i < count; i++)
+		amdgpu_bo_unref(&snapshot[i]);
+	kvfree(snapshot);
+	return ret;
 }
 
 /**
@@ -578,6 +603,16 @@ uint64_t amdgpu_vm_generation(struct amdgpu_device *adev, struct amdgpu_vm *vm)
 	return result;
 }
 
+static int amdgpu_vm_evicted_priority_cmp(void *priv, const struct list_head *a,
+					  const struct list_head *b)
+{
+	const struct amdgpu_vm_bo_base *first, *second;
+
+	first = list_entry(a, struct amdgpu_vm_bo_base, vm_status);
+	second = list_entry(b, struct amdgpu_vm_bo_base, vm_status);
+	return second->bo->vm_priority_offset - first->bo->vm_priority_offset;
+}
+
 /**
  * amdgpu_vm_validate - validate evicted BOs tracked in the VM
  *
@@ -605,7 +640,6 @@ int amdgpu_vm_validate(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 
 	dma_resv_assert_held(vm->root.bo->tbo.base.resv);
 	if (vm->generation != new_vm_generation) {
-		vm->generation = new_vm_generation;
 		amdgpu_vm_bo_reset_state_machine(vm);
 		amdgpu_vm_fini_entities(vm);
 		r = amdgpu_vm_init_entities(adev, vm);
@@ -620,8 +654,17 @@ int amdgpu_vm_validate(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 
 		vm->update_funcs->map_table(to_amdgpu_bo_vm(bo_base->bo));
 		bo_base->moved = true;
+
+		if (vm->generation != new_vm_generation) {
+			r = amdgpu_vm_pt_clear(adev, vm, to_amdgpu_bo_vm(bo_base->bo), false);
+			if (r)
+				return r;
+		}
+
 		amdgpu_vm_bo_needs_update(bo_base);
 	}
+
+	vm->generation = new_vm_generation;
 
 	/*
 	 * As soon as all page tables are in place we can start updating them
@@ -631,6 +674,14 @@ int amdgpu_vm_validate(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 	vm->evicting = false;
 	amdgpu_vm_eviction_unlock(vm);
 
+	/*
+	 * Give the highest priority evictees the first placement attempts.
+	 * list_sort preserves the existing traversal order between equal hints.
+	 */
+	if (vm->sort_evicted) {
+		list_sort(NULL, &vm->always_valid.evicted, amdgpu_vm_evicted_priority_cmp);
+		vm->sort_evicted = false;
+	}
 	list_for_each_entry_safe(bo_base, tmp, &vm->always_valid.evicted,
 				 vm_status) {
 		r = validate(param, bo_base->bo);
@@ -993,6 +1044,98 @@ uint64_t amdgpu_vm_map_gart(const dma_addr_t *pages_addr, uint64_t addr)
 }
 
 /**
+ * amdgpu_vm_tlb_seq - return tlb flush sequence number
+ * @vm: the amdgpu_vm structure to query
+ *
+ * Returns the tlb flush sequence number which indicates that the VM TLBs needs
+ * to be invalidated whenever the sequence number change.
+ */
+uint64_t amdgpu_vm_tlb_seq(struct amdgpu_vm *vm)
+{
+	struct dma_fence *fence;
+	u64 tlb_seq;
+
+	rcu_read_lock();
+	fence = dma_fence_get_rcu_safe(&vm->last_seq_flush);
+	rcu_read_unlock();
+
+	/* Chain nodes can complete in a different order on the two VM entities. */
+	tlb_seq = fence->seqno;
+	do {
+		if (!dma_fence_is_signaled(dma_fence_chain_contained(fence)))
+			--tlb_seq;
+		fence = dma_fence_chain_walk(fence);
+	} while (fence);
+
+	return tlb_seq + atomic64_read(&vm->completed_bind_seq);
+}
+
+/**
+ * amdgpu_vm_tlb_flush - prepare TLB flush
+ *
+ * @params: parameters for update
+ * @chain: dma_fence_chain for the signaling callback
+ * @fence: input fence to sync TLB flush with
+ *
+ * Increments the tlb sequence to make sure that future CS execute a VM flush.
+ */
+static void
+amdgpu_vm_tlb_flush(struct amdgpu_vm_update_params *params,
+		    struct dma_fence_chain *chain,
+		    struct dma_fence *fence)
+{
+	struct amdgpu_vm *vm = params->vm;
+	struct dma_fence *prev;
+	u64 seq = atomic64_inc_return(&vm->tlb_seq);
+
+	prev = rcu_dereference_protected(vm->last_seq_flush,
+					 lockdep_is_held(&vm->eviction_lock));
+	dma_fence_chain_init(chain, prev, dma_fence_get(fence), seq);
+	rcu_assign_pointer(vm->last_seq_flush, dma_fence_get(&chain->base));
+
+	/* Unlink chain nodes which have already signaled and drop initial ref */
+	dma_fence_put(dma_fence_chain_walk(&chain->base));
+
+	/* Prepare a TLB flush fence to be attached to PTs */
+	/* The check for need_tlb_fence should be dropped once we
+	 * sort out the issues with KIQ/MES TLB invalidation timeouts.
+	 */
+	if (!params->unlocked && vm->need_tlb_fence) {
+		amdgpu_vm_tlb_fence_create(params->adev, vm, fence,
+					   &vm->last_tlb_inv);
+
+		/* Makes sure no PD/PT is freed before the flush */
+		dma_resv_add_fence(vm->root.bo->tbo.base.resv,
+				   vm->last_tlb_inv, DMA_RESV_USAGE_BOOKKEEP);
+	}
+}
+
+static int amdgpu_vm_commit_update(struct amdgpu_vm_update_params *params,
+				   struct dma_fence **fence,
+				   struct dma_fence_chain **chain)
+{
+	struct amdgpu_vm *vm = params->vm;
+	struct dma_fence *update = NULL;
+	int r;
+
+	if (!params->needs_flush)
+		return vm->update_funcs->commit(params, fence);
+
+	/* Track this update even when the caller does not request a fence. */
+	r = vm->update_funcs->commit(params, &update);
+	if (update) {
+		if (fence && (!params->immediate || vm->use_cpu_for_update)) {
+			dma_fence_put(*fence);
+			*fence = dma_fence_get(update);
+		}
+		amdgpu_vm_tlb_flush(params, *chain, update);
+		*chain = NULL;
+		dma_fence_put(update);
+	}
+	return r;
+}
+
+/**
  * amdgpu_vm_update_pdes - make sure that all directories are valid
  *
  * @adev: amdgpu_device pointer
@@ -1009,8 +1152,9 @@ int amdgpu_vm_update_pdes(struct amdgpu_device *adev,
 {
 	struct amdgpu_vm_update_params params;
 	struct amdgpu_vm_bo_base *entry, *tmp;
+	struct dma_fence_chain *chain;
 	bool flush_tlb_needed = false;
-	int r, idx;
+	int r, ret, idx;
 
 	amdgpu_vm_assert_locked(vm);
 
@@ -1020,13 +1164,25 @@ int amdgpu_vm_update_pdes(struct amdgpu_device *adev,
 	if (!drm_dev_enter(adev_to_drm(adev), &idx))
 		return -ENODEV;
 
+	chain = dma_fence_chain_alloc();
+	if (!chain) {
+		r = -ENOMEM;
+		goto error_dev_exit;
+	}
+
 	memset(&params, 0, sizeof(params));
 	params.adev = adev;
 	params.vm = vm;
 	params.immediate = immediate;
+	params.k_job_id = AMDGPU_KERNEL_JOB_ID_VM_UPDATE_PDES;
 
-	r = vm->update_funcs->prepare(&params, NULL,
-				      AMDGPU_KERNEL_JOB_ID_VM_UPDATE_PDES);
+	amdgpu_vm_eviction_lock(vm);
+	if (vm->evicting) {
+		r = -EBUSY;
+		goto error;
+	}
+
+	r = vm->update_funcs->prepare(&params, NULL);
 	if (r)
 		goto error;
 
@@ -1036,79 +1192,189 @@ int amdgpu_vm_update_pdes(struct amdgpu_device *adev,
 
 		r = amdgpu_vm_pde_update(&params, entry);
 		if (r)
-			goto error;
+			break;
 	}
 
-	r = vm->update_funcs->commit(&params, &vm->last_update);
+	params.needs_flush = flush_tlb_needed;
+	ret = amdgpu_vm_commit_update(&params, &vm->last_update, &chain);
+	if (!r)
+		r = ret;
+
 	if (r)
 		goto error;
-
-	if (flush_tlb_needed)
-		atomic64_inc(&vm->tlb_seq);
 
 	list_for_each_entry_safe(entry, tmp, &vm->kernel.needs_update,
 				 vm_status)
 		amdgpu_vm_bo_idle(entry);
 
 error:
+	dma_fence_chain_free(chain);
+	amdgpu_vm_eviction_unlock(vm);
+
+error_dev_exit:
 	drm_dev_exit(idx);
 	return r;
 }
 
-/**
- * amdgpu_vm_tlb_seq_cb - make sure to increment tlb sequence
- * @fence: unused
- * @cb: the callback structure
- *
- * Increments the tlb sequence to make sure that future CS execute a VM flush.
- */
-static void amdgpu_vm_tlb_seq_cb(struct dma_fence *fence,
-				 struct dma_fence_cb *cb)
-{
-	struct amdgpu_vm_tlb_seq_struct *tlb_cb;
+struct amdgpu_vm_update_batch {
+	struct amdgpu_vm_update_params params;
+	struct dma_fence_chain *chain;
+	int idx;
+};
 
-	tlb_cb = container_of(cb, typeof(*tlb_cb), cb);
-	atomic64_inc(&tlb_cb->vm->tlb_seq);
-	kfree(tlb_cb);
+static int amdgpu_vm_update_begin(struct amdgpu_vm_update_batch *batch,
+				  struct amdgpu_device *adev,
+				  struct amdgpu_vm *vm, bool immediate,
+				  bool unlocked, bool flush_tlb,
+				  bool allow_override, struct amdgpu_sync *sync)
+{
+	struct amdgpu_vm_update_params *params = &batch->params;
+	int r;
+
+	memset(batch, 0, sizeof(*batch));
+
+	if (!drm_dev_enter(adev_to_drm(adev), &batch->idx))
+		return -ENODEV;
+
+	batch->chain = dma_fence_chain_alloc();
+	if (!batch->chain) {
+		drm_dev_exit(batch->idx);
+		return -ENOMEM;
+	}
+
+	/* Vega20+XGMI where PTEs get inadvertently cached in L2 texture cache,
+	 * heavy-weight flush TLB unconditionally.
+	 */
+	flush_tlb |= adev->gmc.xgmi.num_physical_nodes &&
+		     amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(9, 4, 0);
+
+	/*
+	 * On GFX8 and older any 8 PTE block with a valid bit set enters the TLB
+	 */
+	flush_tlb |= amdgpu_ip_version(adev, GC_HWIP, 0) < IP_VERSION(9, 0, 0);
+
+	params->adev = adev;
+	params->vm = vm;
+	params->immediate = immediate;
+	params->unlocked = unlocked;
+	params->needs_flush = flush_tlb;
+	params->override_pte = allow_override && adev->gmc.override_pte;
+	params->k_job_id = AMDGPU_KERNEL_JOB_ID_VM_UPDATE_RANGE;
+	INIT_LIST_HEAD(&params->tlb_flush_waitlist);
+
+	amdgpu_vm_eviction_lock(vm);
+	if (vm->evicting) {
+		r = -EBUSY;
+		goto error_free;
+	}
+
+	if (!unlocked && !dma_fence_is_signaled(vm->last_unlocked)) {
+		struct dma_fence *tmp = dma_fence_get_stub();
+
+		amdgpu_bo_fence(vm->root.bo, vm->last_unlocked, true);
+		swap(vm->last_unlocked, tmp);
+		dma_fence_put(tmp);
+	}
+
+	r = vm->update_funcs->prepare(params, sync);
+	if (r)
+		goto error_free;
+
+	return 0;
+
+error_free:
+	dma_fence_chain_free(batch->chain);
+	amdgpu_vm_eviction_unlock(vm);
+	drm_dev_exit(batch->idx);
+	return r;
 }
 
-/**
- * amdgpu_vm_tlb_flush - prepare TLB flush
- *
- * @params: parameters for update
- * @fence: input fence to sync TLB flush with
- * @tlb_cb: the callback structure
- *
- * Increments the tlb sequence to make sure that future CS execute a VM flush.
- */
-static void
-amdgpu_vm_tlb_flush(struct amdgpu_vm_update_params *params,
-		    struct dma_fence *fence,
-		    struct amdgpu_vm_tlb_seq_struct *tlb_cb)
+static int amdgpu_vm_update_pages(struct amdgpu_vm_update_params *params,
+				  uint64_t start, uint64_t last, uint64_t flags,
+				  uint64_t offset, uint64_t vram_base,
+				  struct ttm_resource *res, dma_addr_t *pages_addr)
 {
+	struct amdgpu_device *adev = params->adev;
+	struct amdgpu_res_cursor cursor;
+	int r;
+
+	params->pages_addr = pages_addr;
+	amdgpu_res_first(pages_addr ? NULL : res, offset,
+			 (last - start + 1) * AMDGPU_GPU_PAGE_SIZE, &cursor);
+	while (cursor.remaining) {
+		uint64_t tmp, num_entries, addr;
+
+		num_entries = cursor.size >> AMDGPU_GPU_PAGE_SHIFT;
+		if (pages_addr) {
+			bool contiguous = true;
+
+			if (num_entries > AMDGPU_GPU_PAGES_IN_CPU_PAGE) {
+				uint64_t pfn = cursor.start >> PAGE_SHIFT;
+				uint64_t count;
+
+				contiguous = pages_addr[pfn + 1] ==
+					pages_addr[pfn] + PAGE_SIZE;
+
+				tmp = num_entries /
+					AMDGPU_GPU_PAGES_IN_CPU_PAGE;
+				for (count = 2; count < tmp; ++count) {
+					uint64_t idx = pfn + count;
+
+					if (contiguous != (pages_addr[idx] ==
+					    pages_addr[idx - 1] + PAGE_SIZE))
+						break;
+				}
+				if (!contiguous)
+					count--;
+				num_entries = count *
+					AMDGPU_GPU_PAGES_IN_CPU_PAGE;
+			}
+
+			if (!contiguous) {
+				addr = cursor.start;
+				params->pages_addr = pages_addr;
+			} else {
+				addr = pages_addr[cursor.start >> PAGE_SHIFT];
+				params->pages_addr = NULL;
+			}
+
+		} else if (flags & (AMDGPU_PTE_VALID | AMDGPU_PTE_PRT_FLAG(adev))) {
+			addr = vram_base + cursor.start;
+		} else {
+			addr = 0;
+		}
+
+		tmp = start + num_entries;
+		r = amdgpu_vm_ptes_update(params, start, tmp, addr, flags);
+		if (r)
+			return r;
+
+		amdgpu_res_next(&cursor, num_entries * AMDGPU_GPU_PAGE_SIZE);
+		start = tmp;
+	}
+
+	return 0;
+}
+
+static int amdgpu_vm_update_end(struct amdgpu_vm_update_batch *batch,
+				struct dma_fence **fence)
+{
+	struct amdgpu_vm_update_params *params = &batch->params;
 	struct amdgpu_vm *vm = params->vm;
+	int r;
 
-	tlb_cb->vm = vm;
-	if (fence && !dma_fence_add_callback(fence, &tlb_cb->cb,
-					     amdgpu_vm_tlb_seq_cb)) {
-		dma_fence_put(vm->last_seq_flush);
-		vm->last_seq_flush = dma_fence_get(fence);
-	} else {
-		amdgpu_vm_tlb_seq_cb(NULL, &tlb_cb->cb);
-	}
+	/* Publish any queued prefix, including when a later range failed. */
+	r = amdgpu_vm_commit_update(params, fence, &batch->chain);
+	if (r)
+		goto error_free;
 
-	/* Prepare a TLB flush fence to be attached to PTs */
-	/* The check for need_tlb_fence should be dropped once we
-	 * sort out the issues with KIQ/MES TLB invalidation timeouts.
-	 */
-	if (!params->unlocked && vm->need_tlb_fence) {
-		amdgpu_vm_tlb_fence_create(params->adev, vm, fence,
-					   &vm->last_tlb_inv);
+	amdgpu_vm_pt_free_list(params->adev, params);
 
-		/* Makes sure no PD/PT is freed before the flush */
-		dma_resv_add_fence(vm->root.bo->tbo.base.resv,
-				   vm->last_tlb_inv, DMA_RESV_USAGE_BOOKKEEP);
-	}
+error_free:
+	dma_fence_chain_free(batch->chain);
+	amdgpu_vm_eviction_unlock(vm);
+	drm_dev_exit(batch->idx);
+	return r;
 }
 
 /**
@@ -1143,130 +1409,18 @@ int amdgpu_vm_update_range(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 			   struct ttm_resource *res, dma_addr_t *pages_addr,
 			   struct dma_fence **fence)
 {
-	struct amdgpu_vm_tlb_seq_struct *tlb_cb;
-	struct amdgpu_vm_update_params params;
-	struct amdgpu_res_cursor cursor;
-	int r, idx;
+	struct amdgpu_vm_update_batch batch;
+	int r, ret;
 
-	if (!drm_dev_enter(adev_to_drm(adev), &idx))
-		return -ENODEV;
-
-	tlb_cb = kmalloc_obj(*tlb_cb);
-	if (!tlb_cb) {
-		drm_dev_exit(idx);
-		return -ENOMEM;
-	}
-
-	/* Vega20+XGMI where PTEs get inadvertently cached in L2 texture cache,
-	 * heavy-weight flush TLB unconditionally.
-	 */
-	flush_tlb |= adev->gmc.xgmi.num_physical_nodes &&
-		     amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(9, 4, 0);
-
-	/*
-	 * On GFX8 and older any 8 PTE block with a valid bit set enters the TLB
-	 */
-	flush_tlb |= amdgpu_ip_version(adev, GC_HWIP, 0) < IP_VERSION(9, 0, 0);
-
-	memset(&params, 0, sizeof(params));
-	params.adev = adev;
-	params.vm = vm;
-	params.immediate = immediate;
-	params.pages_addr = pages_addr;
-	params.unlocked = unlocked;
-	params.needs_flush = flush_tlb;
-	params.override_pte = allow_override && adev->gmc.override_pte;
-	INIT_LIST_HEAD(&params.tlb_flush_waitlist);
-
-	amdgpu_vm_eviction_lock(vm);
-	if (vm->evicting) {
-		r = -EBUSY;
-		goto error_free;
-	}
-
-	if (!unlocked && !dma_fence_is_signaled(vm->last_unlocked)) {
-		struct dma_fence *tmp = dma_fence_get_stub();
-
-		amdgpu_bo_fence(vm->root.bo, vm->last_unlocked, true);
-		swap(vm->last_unlocked, tmp);
-		dma_fence_put(tmp);
-	}
-
-	r = vm->update_funcs->prepare(&params, sync,
-				      AMDGPU_KERNEL_JOB_ID_VM_UPDATE_RANGE);
+	r = amdgpu_vm_update_begin(&batch, adev, vm, immediate, unlocked,
+				   flush_tlb, allow_override, sync);
 	if (r)
-		goto error_free;
+		return r;
 
-	amdgpu_res_first(pages_addr ? NULL : res, offset,
-			 (last - start + 1) * AMDGPU_GPU_PAGE_SIZE, &cursor);
-	while (cursor.remaining) {
-		uint64_t tmp, num_entries, addr;
-
-		num_entries = cursor.size >> AMDGPU_GPU_PAGE_SHIFT;
-		if (pages_addr) {
-			bool contiguous = true;
-
-			if (num_entries > AMDGPU_GPU_PAGES_IN_CPU_PAGE) {
-				uint64_t pfn = cursor.start >> PAGE_SHIFT;
-				uint64_t count;
-
-				contiguous = pages_addr[pfn + 1] ==
-					pages_addr[pfn] + PAGE_SIZE;
-
-				tmp = num_entries /
-					AMDGPU_GPU_PAGES_IN_CPU_PAGE;
-				for (count = 2; count < tmp; ++count) {
-					uint64_t idx = pfn + count;
-
-					if (contiguous != (pages_addr[idx] ==
-					    pages_addr[idx - 1] + PAGE_SIZE))
-						break;
-				}
-				if (!contiguous)
-					count--;
-				num_entries = count *
-					AMDGPU_GPU_PAGES_IN_CPU_PAGE;
-			}
-
-			if (!contiguous) {
-				addr = cursor.start;
-				params.pages_addr = pages_addr;
-			} else {
-				addr = pages_addr[cursor.start >> PAGE_SHIFT];
-				params.pages_addr = NULL;
-			}
-
-		} else if (flags & (AMDGPU_PTE_VALID | AMDGPU_PTE_PRT_FLAG(adev))) {
-			addr = vram_base + cursor.start;
-		} else {
-			addr = 0;
-		}
-
-		tmp = start + num_entries;
-		r = amdgpu_vm_ptes_update(&params, start, tmp, addr, flags);
-		if (r)
-			goto error_free;
-
-		amdgpu_res_next(&cursor, num_entries * AMDGPU_GPU_PAGE_SIZE);
-		start = tmp;
-	}
-
-	r = vm->update_funcs->commit(&params, fence);
-	if (r)
-		goto error_free;
-
-	if (params.needs_flush) {
-		amdgpu_vm_tlb_flush(&params, *fence, tlb_cb);
-		tlb_cb = NULL;
-	}
-
-	amdgpu_vm_pt_free_list(adev, &params);
-
-error_free:
-	kfree(tlb_cb);
-	amdgpu_vm_eviction_unlock(vm);
-	drm_dev_exit(idx);
-	return r;
+	r = amdgpu_vm_update_pages(&batch.params, start, last, flags, offset,
+				   vram_base, res, pages_addr);
+	ret = amdgpu_vm_update_end(&batch, fence);
+	return r ? r : ret;
 }
 
 void amdgpu_vm_get_memory(struct amdgpu_vm *vm,
@@ -1277,21 +1431,13 @@ void amdgpu_vm_get_memory(struct amdgpu_vm *vm,
 	spin_unlock(&vm->stats_lock);
 }
 
-/**
- * amdgpu_vm_bo_update - update all BO mappings in the vm page table
- *
- * @adev: amdgpu_device pointer
- * @bo_va: requested BO and VM object
- * @clear: if true clear the entries
- *
- * Fill in the page table entries for @bo_va.
- *
- * Returns:
- * 0 for success, -EINVAL for failure.
- */
-int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
-			bool clear)
+static void amdgpu_vm_bo_update_done(struct amdgpu_bo_va *bo_va, bool clear);
+
+static int amdgpu_vm_bo_update_internal(struct amdgpu_device *adev,
+				       struct amdgpu_bo_va *bo_va, bool clear,
+				       struct amdgpu_vm_update_batch *shared)
 {
+	struct amdgpu_vm_update_batch local_batch, *batch = shared ?: &local_batch;
 	struct amdgpu_bo *bo = bo_va->base.bo;
 	struct amdgpu_vm *vm = bo_va->base.vm;
 	struct amdgpu_bo_va_mapping *mapping;
@@ -1302,8 +1448,8 @@ int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
 	bool flush_tlb = clear;
 	uint64_t vram_base;
 	uint64_t flags;
-	bool uncached;
-	int r;
+	bool uncached, batching;
+	int r = 0, ret;
 
 	amdgpu_sync_create(&sync);
 	if (clear) {
@@ -1344,10 +1490,12 @@ int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
 			pages_addr = bo->tbo.ttm->dma_address;
 
 		/* Implicitly sync to moving fences before mapping anything */
-		r = amdgpu_sync_resv(adev, &sync, bo->tbo.base.resv,
-				     AMDGPU_SYNC_EXPLICIT, vm);
-		if (r)
-			goto error_free;
+		if (!shared) {
+			r = amdgpu_sync_resv(adev, &sync, bo->tbo.base.resv,
+					     AMDGPU_SYNC_EXPLICIT, vm);
+			if (r)
+				goto error_free;
+		}
 	}
 
 	if (bo) {
@@ -1380,6 +1528,17 @@ int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
 		list_splice_init(&bo_va->valids, &bo_va->invalids);
 	}
 
+	batching = shared || !list_empty(&bo_va->invalids);
+	if (shared) {
+		batch->params.needs_flush |= flush_tlb;
+		batch->params.override_pte = !uncached && adev->gmc.override_pte;
+	} else if (batching) {
+		r = amdgpu_vm_update_begin(batch, adev, vm, false, false,
+					   flush_tlb, !uncached, &sync);
+		if (r)
+			goto error_free;
+	}
+
 	list_for_each_entry(mapping, &bo_va->invalids, list) {
 		uint64_t update_flags = flags;
 
@@ -1397,14 +1556,32 @@ int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
 
 		trace_amdgpu_vm_bo_update(mapping);
 
-		r = amdgpu_vm_update_range(adev, vm, false, false, flush_tlb,
-					   !uncached, &sync, mapping->start,
+		r = amdgpu_vm_update_pages(&batch->params, mapping->start,
 					   mapping->last, update_flags,
 					   mapping->offset, vram_base, mem,
-					   pages_addr, last_update);
+					   pages_addr);
 		if (r)
-			goto error_free;
+			break;
 	}
+
+	if (batching && !shared) {
+		ret = amdgpu_vm_update_end(batch, last_update);
+		if (!r)
+			r = ret;
+	}
+	if (!r && !shared)
+		amdgpu_vm_bo_update_done(bo_va, clear);
+
+error_free:
+	amdgpu_sync_free(&sync);
+	return r;
+}
+
+static void amdgpu_vm_bo_update_done(struct amdgpu_bo_va *bo_va, bool clear)
+{
+	struct amdgpu_bo *bo = bo_va->base.bo;
+	struct amdgpu_vm *vm = bo_va->base.vm;
+	struct amdgpu_bo_va_mapping *mapping;
 
 	/* If the BO is not in its preferred location add it back to
 	 * the evicted list so that it gets validated again on the
@@ -1427,6 +1604,11 @@ int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
 		amdgpu_vm_bo_idle(&bo_va->base);
 	}
 
+	if (clear && trace_amdgpu_vm_bo_clear_enabled()) {
+		list_for_each_entry(mapping, &bo_va->invalids, list)
+			trace_amdgpu_vm_bo_clear(vm, mapping);
+	}
+
 	list_splice_init(&bo_va->invalids, &bo_va->valids);
 	bo_va->cleared = clear;
 	bo_va->base.moved = false;
@@ -1435,10 +1617,167 @@ int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
 		list_for_each_entry(mapping, &bo_va->valids, list)
 			trace_amdgpu_vm_bo_mapping(mapping);
 	}
+}
 
-error_free:
+/**
+ * amdgpu_vm_bo_update - update all BO mappings in the vm page table
+ *
+ * @adev: amdgpu_device pointer
+ * @bo_va: requested BO and VM object
+ * @clear: if true clear the entries
+ *
+ * Fill in the page table entries for @bo_va.
+ *
+ * Returns:
+ * 0 for success, -EINVAL for failure.
+ */
+int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
+			bool clear)
+{
+	struct amdgpu_vm *vm = bo_va->base.vm;
+	int r;
+
+	/* A retried clear must not erase a replacement mapping. */
+	if (!clear && (!list_empty(&vm->freed) ||
+		       !list_empty(&vm->freed_explicit))) {
+		r = amdgpu_vm_clear_freed(adev, vm, &vm->last_update);
+		if (r)
+			return r;
+	}
+
+	return amdgpu_vm_bo_update_internal(adev, bo_va, clear, NULL);
+}
+
+static bool amdgpu_vm_bo_can_batch(struct amdgpu_vm *vm,
+				   struct amdgpu_bo_va *bo_va)
+{
+	struct amdgpu_bo *bo = bo_va->base.bo;
+
+	return (!bo || (amdgpu_vm_is_bo_always_valid(vm, bo) &&
+			 !drm_gem_is_imported(&bo->tbo.base))) &&
+		(bo_va->base.moved || bo_va->cleared || !list_empty(&bo_va->invalids));
+}
+
+/* Explicit native binds can retire only mappings protected by the root. */
+bool amdgpu_vm_range_is_private(struct amdgpu_vm *vm, u64 start, u64 last)
+{
+	struct amdgpu_bo_va_mapping *mapping;
+
+	amdgpu_vm_assert_locked(vm);
+	for (mapping = amdgpu_vm_it_iter_first(&vm->va, start, last); mapping;
+	     mapping = amdgpu_vm_it_iter_next(mapping, start, last)) {
+		struct amdgpu_bo *bo = mapping->bo_va->base.bo;
+
+		if (!bo) {
+			if (!(mapping->flags & AMDGPU_VM_PAGE_PRT))
+				return false;
+		} else if (!amdgpu_vm_is_bo_always_valid(vm, bo) ||
+			   drm_gem_is_imported(&bo->tbo.base) ||
+			   amdgpu_ttm_tt_get_usermm(bo->tbo.ttm)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Only accepted timeline batches may discard these records: update failures
+ * stop that VM rather than retrying clears over already submitted mappings.
+ * Every record is covered by a REPLACE in this batch. PRT has no backing BO,
+ * and ASICs without set_prt have no global PRT reference to retire either.
+ */
+bool amdgpu_vm_skip_prt_clears(struct amdgpu_device *adev,
+		struct amdgpu_vm *vm, struct xarray *bos, struct list_head *freed)
+{
+	struct amdgpu_bo_va_mapping *mapping, *tmp;
+	struct amdgpu_bo_va *bo_va;
+	unsigned long index;
+	bool skipped = false;
+
+	if (adev->gmc.gmc_funcs->set_prt || list_empty(freed))
+		return false;
+
+	/* All final mappings must be submitted by the shared native BO batch. */
+	xa_for_each(bos, index, bo_va) {
+		struct amdgpu_bo *bo = bo_va->base.bo;
+
+		if (bo && (!amdgpu_vm_is_bo_always_valid(vm, bo) ||
+			   drm_gem_is_imported(&bo->tbo.base) ||
+			   amdgpu_ttm_tt_get_usermm(bo->tbo.ttm)))
+			return false;
+	}
+	list_for_each_entry_safe(mapping, tmp, freed, list) {
+		if (!(mapping->flags & AMDGPU_VM_PAGE_PRT))
+			continue;
+		list_del(&mapping->list);
+		kfree(mapping);
+		skipped = true;
+	}
+	return skipped;
+}
+
+/* Share a submission for PRT mappings and native BOs with the root reservation. */
+int amdgpu_vm_bo_update_batch(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+			      struct xarray *bos, bool flush_tlb)
+{
+	struct amdgpu_vm_update_batch batch;
+	struct amdgpu_bo_va *bo_va, *prt_va = NULL;
+	struct dma_fence *fence = NULL;
+	struct amdgpu_sync sync;
+	unsigned long index;
+	bool pending = false, sync_bos = false;
+	int r = 0, ret;
+
+	xa_for_each(bos, index, bo_va) {
+		if (amdgpu_vm_bo_can_batch(vm, bo_va)) {
+			pending = true;
+			sync_bos |= bo_va->base.bo != NULL;
+			continue;
+		}
+		r = amdgpu_vm_bo_update(adev, bo_va, false);
+		if (r)
+			return r;
+	}
+	if (!pending)
+		return 0;
+
+	amdgpu_sync_create(&sync);
+	if (sync_bos)
+		r = amdgpu_sync_resv(adev, &sync, vm->root.bo->tbo.base.resv,
+				     AMDGPU_SYNC_EXPLICIT, vm);
+	if (!r)
+		r = amdgpu_vm_update_begin(&batch, adev, vm, false, false,
+					   flush_tlb, false, &sync);
 	amdgpu_sync_free(&sync);
-	return r;
+	if (r)
+		return r;
+
+	xa_for_each(bos, index, bo_va) {
+		if (!amdgpu_vm_bo_can_batch(vm, bo_va))
+			continue;
+		if (!bo_va->base.bo)
+			prt_va = bo_va;
+		r = amdgpu_vm_bo_update_internal(adev, bo_va, false, &batch);
+		if (r)
+			break;
+	}
+	ret = amdgpu_vm_update_end(&batch, &fence);
+	if (fence) {
+		dma_fence_put(vm->last_update);
+		vm->last_update = fence;
+		/* Publish submitted PRT work even when a later range failed. */
+		if (prt_va) {
+			dma_fence_put(prt_va->last_pt_update);
+			prt_va->last_pt_update = dma_fence_get(fence);
+		}
+	}
+	if (r || ret)
+		return r ?: ret;
+
+	/* Keep every mapping retryable until the shared commit succeeds. */
+	xa_for_each(bos, index, bo_va)
+		if (amdgpu_vm_bo_can_batch(vm, bo_va))
+			amdgpu_vm_bo_update_done(bo_va, false);
+	return 0;
 }
 
 /**
@@ -1540,8 +1879,13 @@ static void amdgpu_vm_free_mapping(struct amdgpu_device *adev,
 				   struct amdgpu_bo_va_mapping *mapping,
 				   struct dma_fence *fence)
 {
-	if (mapping->flags & AMDGPU_VM_PAGE_PRT)
+	if (mapping->flags & AMDGPU_VM_PAGE_PRT) {
+		if (vm->need_tlb_fence) {
+			amdgpu_vm_prt_get(adev);
+			amdgpu_vm_add_prt_cb(adev, vm->last_tlb_inv);
+		}
 		amdgpu_vm_add_prt_cb(adev, fence);
+	}
 	kfree(mapping);
 }
 
@@ -1567,12 +1911,14 @@ static void amdgpu_vm_prt_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
 }
 
 /**
- * amdgpu_vm_clear_freed - clear freed BOs in the PT
+ * amdgpu_vm_clear_freed_list - clear retired mappings in the PT
  *
  * @adev: amdgpu_device pointer
  * @vm: requested vm
- * @fence: optional resulting fence (unchanged if no work needed to be done
- * or if an error occurred)
+ * @freed: retired mappings to clear; unfinished records remain on this list
+ * @mode: reservation dependencies required for these retirements
+ * @fence: optional fence for successful clear operations, including when
+ *         a later clear fails
  *
  * Make sure all freed BOs are cleared in the PT.
  * PTs have to be reserved and mutex must be locked!
@@ -1581,43 +1927,52 @@ static void amdgpu_vm_prt_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
  * 0 for success.
  *
  */
-int amdgpu_vm_clear_freed(struct amdgpu_device *adev,
-			  struct amdgpu_vm *vm,
-			  struct dma_fence **fence)
+int amdgpu_vm_clear_freed_list(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+			     struct list_head *freed, enum amdgpu_sync_mode mode,
+			     struct dma_fence **fence)
 {
-	struct amdgpu_bo_va_mapping *mapping;
+	struct amdgpu_bo_va_mapping *mapping, *tmp;
+	struct amdgpu_vm_update_batch batch;
+	LIST_HEAD(cleared);
 	struct dma_fence *f = NULL;
 	struct amdgpu_sync sync;
-	int r;
+	int r, ret;
 
-	if (list_empty(&vm->freed))
+	if (list_empty(freed))
 		return 0;
 
-	/*
-	 * Implicitly sync to command submissions in the same VM before
-	 * unmapping.
-	 */
 	amdgpu_sync_create(&sync);
 	r = amdgpu_sync_resv(adev, &sync, vm->root.bo->tbo.base.resv,
-			     AMDGPU_SYNC_EQ_OWNER, vm);
+			     mode, vm);
 	if (r)
 		goto error_free;
 
-	while (!list_empty(&vm->freed)) {
-		mapping = list_first_entry(&vm->freed,
-			struct amdgpu_bo_va_mapping, list);
-		list_del(&mapping->list);
+	r = amdgpu_vm_update_begin(&batch, adev, vm, false, false,
+				   true, false, &sync);
+	if (r)
+		goto error_free;
 
-		r = amdgpu_vm_update_range(adev, vm, false, false, true, false,
-					   &sync, mapping->start, mapping->last,
-					   0, 0, 0, NULL, NULL, &f);
-		amdgpu_vm_free_mapping(adev, vm, mapping, f);
-		if (r) {
-			dma_fence_put(f);
-			goto error_free;
-		}
+	list_for_each_entry_safe(mapping, tmp, freed, list) {
+		r = amdgpu_vm_update_pages(&batch.params, mapping->start,
+					   mapping->last, 0, 0, 0, NULL, NULL);
+		if (r)
+			break;
+		list_move_tail(&mapping->list, &cleared);
 	}
 
+	ret = amdgpu_vm_update_end(&batch, &f);
+	if (ret) {
+		list_splice_init(&cleared, freed);
+	} else {
+		list_for_each_entry_safe(mapping, tmp, &cleared, list) {
+			list_del(&mapping->list);
+			amdgpu_vm_free_mapping(adev, vm, mapping, f);
+		}
+	}
+	if (!r)
+		r = ret;
+
+	/* Preserve the fence for earlier successful clears on error. */
 	if (fence && f) {
 		dma_fence_put(*fence);
 		*fence = f;
@@ -1629,6 +1984,20 @@ error_free:
 	amdgpu_sync_free(&sync);
 	return r;
 
+}
+
+int amdgpu_vm_clear_freed(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+			  struct dma_fence **fence)
+{
+	int r;
+
+	r = amdgpu_vm_clear_freed_list(adev, vm, &vm->freed,
+				       AMDGPU_SYNC_EQ_OWNER, fence);
+	if (r)
+		return r;
+
+	return amdgpu_vm_clear_freed_list(adev, vm, &vm->freed_explicit,
+					AMDGPU_SYNC_EXPLICIT_UNMAP, fence);
 }
 
 /**
@@ -1816,23 +2185,26 @@ static void amdgpu_vm_bo_insert_map(struct amdgpu_device *adev,
 				    struct amdgpu_bo_va_mapping *mapping)
 {
 	struct amdgpu_vm *vm = bo_va->base.vm;
-	struct amdgpu_bo *bo = bo_va->base.bo;
 
 	mapping->bo_va = bo_va;
+	mapping->clear_on_unmap = false;
+	if (amdgpu_vm_is_bo_always_valid(vm, bo_va->base.bo))
+		bo_va->base.bo->vm_priority_locked = true;
 	list_add(&mapping->list, &bo_va->invalids);
 	amdgpu_vm_it_insert(mapping, &vm->va);
 
 	if (mapping->flags & AMDGPU_VM_PAGE_PRT)
 		amdgpu_vm_prt_get(adev);
 
-	if (amdgpu_vm_is_bo_always_valid(vm, bo) && !bo_va->base.moved)
+	/* PRT mappings have no BO and are kept off the state lists */
+	if (bo_va->base.bo && !bo_va->base.moved)
 		amdgpu_vm_bo_needs_update(&bo_va->base);
 
 	trace_amdgpu_vm_bo_map(bo_va, mapping);
 }
 
 /* Validate operation parameters to prevent potential abuse */
-static int amdgpu_vm_verify_parameters(struct amdgpu_device *adev,
+int amdgpu_vm_verify_parameters(struct amdgpu_device *adev,
 					  struct amdgpu_bo *bo,
 					  uint64_t saddr,
 					  uint64_t offset,
@@ -1860,6 +2232,28 @@ static int amdgpu_vm_verify_parameters(struct amdgpu_device *adev,
 		return -EINVAL;
 
 	return 0;
+}
+
+/* The range was validated and the VM remains reserved through insertion. */
+int amdgpu_vm_bo_map_validate(struct amdgpu_vm *vm, uint64_t saddr, uint64_t size)
+{
+	uint64_t start = saddr / AMDGPU_GPU_PAGE_SIZE;
+	uint64_t last = start + (size - 1) / AMDGPU_GPU_PAGE_SIZE;
+
+	amdgpu_vm_assert_locked(vm);
+	return amdgpu_vm_it_iter_first(&vm->va, start, last) ? -EINVAL : 0;
+}
+
+/* Insert a prepared record after validating the range and overlap under lock. */
+void amdgpu_vm_bo_map_prealloc(struct amdgpu_device *adev,
+		struct amdgpu_bo_va *bo_va, uint64_t saddr, uint64_t offset,
+		uint64_t size, uint32_t flags, struct amdgpu_bo_va_mapping *mapping)
+{
+	mapping->start = saddr / AMDGPU_GPU_PAGE_SIZE;
+	mapping->last = mapping->start + (size - 1) / AMDGPU_GPU_PAGE_SIZE;
+	mapping->offset = offset;
+	mapping->flags = flags;
+	amdgpu_vm_bo_insert_map(adev, bo_va, mapping);
 }
 
 /**
@@ -1982,6 +2376,7 @@ int amdgpu_vm_bo_replace_map(struct amdgpu_device *adev,
  * @adev: amdgpu_device pointer
  * @bo_va: bo_va to remove the address from
  * @saddr: where to the BO is mapped
+ * @explicit_sync: userspace has completed all accesses through this mapping
  *
  * Remove a mapping of the BO at the specefied addr from the VM.
  *
@@ -1992,7 +2387,7 @@ int amdgpu_vm_bo_replace_map(struct amdgpu_device *adev,
  */
 int amdgpu_vm_bo_unmap(struct amdgpu_device *adev,
 		       struct amdgpu_bo_va *bo_va,
-		       uint64_t saddr)
+		       u64 saddr, bool explicit_sync)
 {
 	struct amdgpu_bo_va_mapping *mapping;
 	struct amdgpu_vm *vm = bo_va->base.vm;
@@ -2029,8 +2424,9 @@ int amdgpu_vm_bo_unmap(struct amdgpu_device *adev,
 	mapping->bo_va = NULL;
 	trace_amdgpu_vm_bo_unmap(bo_va, mapping);
 
-	if (valid)
-		list_add(&mapping->list, &vm->freed);
+	if (valid || mapping->clear_on_unmap)
+		list_add(&mapping->list, explicit_sync ?
+			 &vm->freed_explicit : &vm->freed);
 	else
 		amdgpu_vm_free_mapping(adev, vm, mapping,
 				       bo_va->last_pt_update);
@@ -2039,45 +2435,37 @@ int amdgpu_vm_bo_unmap(struct amdgpu_device *adev,
 }
 
 /**
- * amdgpu_vm_bo_clear_mappings - remove all mappings in a specific range
+ * amdgpu_vm_bo_clear_mappings_prealloc - clear a validated range
  *
  * @adev: amdgpu_device pointer
  * @vm: VM structure to use
  * @saddr: start of the range
  * @size: size of the range
+ * @before: prepared record for the surviving prefix
+ * @after: prepared record for the surviving suffix
+ * @freed: destination for mappings requiring GPU retirement
+ * @explicit_sync: optional batch eligibility; cleared for unsupported backing
  *
  * Remove all mappings in a range, split them as appropriate.
  *
- * Returns:
- * 0 for success, error for failure.
+ * The caller validates the range and reserves the VM first.
+ * Consumes both records, retaining used splits and freeing unused ones.
  */
-int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
-				struct amdgpu_vm *vm,
-				uint64_t saddr, uint64_t size)
+void amdgpu_vm_bo_clear_mappings_prealloc(struct amdgpu_device *adev,
+				struct amdgpu_vm *vm, uint64_t saddr, uint64_t size,
+				struct amdgpu_bo_va_mapping *before,
+				struct amdgpu_bo_va_mapping *after,
+				struct list_head *freed, bool *explicit_sync)
 {
-	struct amdgpu_bo_va_mapping *before, *after, *tmp, *next;
+	struct amdgpu_bo_va_mapping *tmp, *next;
+	bool range_only = explicit_sync && *explicit_sync;
 	LIST_HEAD(removed);
 	uint64_t eaddr;
-	int r;
-
-	r = amdgpu_vm_verify_parameters(adev, NULL, saddr, 0, size);
-	if (r)
-		return r;
 
 	saddr /= AMDGPU_GPU_PAGE_SIZE;
 	eaddr = saddr + (size - 1) / AMDGPU_GPU_PAGE_SIZE;
 
-	/* Allocate all the needed memory */
-	before = kzalloc_obj(*before);
-	if (!before)
-		return -ENOMEM;
 	INIT_LIST_HEAD(&before->list);
-
-	after = kzalloc_obj(*after);
-	if (!after) {
-		kfree(before);
-		return -ENOMEM;
-	}
 	INIT_LIST_HEAD(&after->list);
 
 	/* Now gather all removed mappings */
@@ -2090,6 +2478,7 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
 			before->offset = tmp->offset;
 			before->flags = tmp->flags;
 			before->bo_va = tmp->bo_va;
+			before->clear_on_unmap = range_only;
 			list_add(&before->list, &tmp->bo_va->invalids);
 		}
 
@@ -2101,6 +2490,7 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
 			after->offset += (after->start - tmp->start) << AMDGPU_GPU_PAGE_SHIFT;
 			after->flags = tmp->flags;
 			after->bo_va = tmp->bo_va;
+			after->clear_on_unmap = range_only;
 			list_add(&after->list, &tmp->bo_va->invalids);
 		}
 
@@ -2115,13 +2505,23 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
 		amdgpu_vm_it_remove(tmp, &vm->va);
 		list_del(&tmp->list);
 
-		if (tmp->start < saddr)
-		    tmp->start = saddr;
-		if (tmp->last > eaddr)
-		    tmp->last = eaddr;
+		/* Explicit batches synchronize only the requested range. */
+		if (range_only) {
+			tmp->start = max(tmp->start, saddr);
+			tmp->last = min(tmp->last, eaddr);
+		}
 
+		if (explicit_sync && *explicit_sync) {
+			struct amdgpu_bo *bo = tmp->bo_va->base.bo;
+
+			if (bo ? (!amdgpu_vm_is_bo_always_valid(vm, bo) ||
+				  drm_gem_is_imported(&bo->tbo.base) ||
+				  amdgpu_ttm_tt_get_usermm(bo->tbo.ttm)) :
+				 !(tmp->flags & AMDGPU_VM_PAGE_PRT))
+				*explicit_sync = false;
+		}
 		tmp->bo_va = NULL;
-		list_add(&tmp->list, &vm->freed);
+		list_add(&tmp->list, freed);
 		trace_amdgpu_vm_bo_unmap(NULL, tmp);
 	}
 
@@ -2154,8 +2554,45 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
 	} else {
 		kfree(after);
 	}
+}
 
+int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
+			       struct amdgpu_vm *vm, uint64_t saddr, uint64_t size)
+{
+	struct amdgpu_bo_va_mapping *before, *after;
+	int r = amdgpu_vm_verify_parameters(adev, NULL, saddr, 0, size);
+
+	if (r)
+		return r;
+	before = kzalloc_obj(*before);
+	if (!before)
+		return -ENOMEM;
+	after = kzalloc_obj(*after);
+	if (!after) {
+		kfree(before);
+		return -ENOMEM;
+	}
+	amdgpu_vm_bo_clear_mappings_prealloc(adev, vm, saddr, size, before, after,
+					   &vm->freed, NULL);
 	return 0;
+}
+
+/* Parameters are validated and all three records allocated before mutation. */
+void amdgpu_vm_bo_replace_map_prealloc(struct amdgpu_device *adev,
+		struct amdgpu_bo_va *bo_va, uint64_t saddr, uint64_t offset,
+		uint64_t size, uint32_t flags, struct amdgpu_bo_va_mapping **maps,
+		struct list_head *freed, bool *explicit_sync)
+{
+	struct amdgpu_bo_va_mapping *mapping = maps[0];
+
+	amdgpu_vm_bo_clear_mappings_prealloc(adev, bo_va->base.vm, saddr, size,
+					   maps[1], maps[2], freed, explicit_sync);
+	mapping->start = saddr / AMDGPU_GPU_PAGE_SIZE;
+	mapping->last = mapping->start + (size - 1) / AMDGPU_GPU_PAGE_SIZE;
+	mapping->offset = offset;
+	mapping->flags = flags;
+	amdgpu_vm_bo_insert_map(adev, bo_va, mapping);
+	maps[0] = maps[1] = maps[2] = NULL;
 }
 
 /**
@@ -2173,6 +2610,7 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
 struct amdgpu_bo_va_mapping *amdgpu_vm_bo_lookup_mapping(struct amdgpu_vm *vm,
 							 uint64_t addr)
 {
+	addr /= AMDGPU_GPU_PAGE_SIZE;
 	return amdgpu_vm_it_iter_first(&vm->va, addr, addr);
 }
 
@@ -2227,10 +2665,18 @@ void amdgpu_vm_bo_del(struct amdgpu_device *adev,
 	dma_resv_assert_held(vm->root.bo->tbo.base.resv);
 
 	if (bo) {
+		/*
+		 * The MMU notifier of a userptr walks bo->vm_bo under the
+		 * notifier_lock, it can't take the BO reservation.
+		 */
+		bool userptr = amdgpu_ttm_tt_is_userptr(bo->tbo.ttm);
+
 		dma_resv_assert_held(bo->tbo.base.resv);
 		if (amdgpu_vm_is_bo_always_valid(vm, bo))
 			ttm_bo_set_bulk_move(&bo->tbo, NULL);
 
+		if (userptr)
+			mutex_lock(&adev->notifier_lock);
 		for (base = &bo_va->base.bo->vm_bo; *base;
 		     base = &(*base)->next) {
 			if (*base != &bo_va->base)
@@ -2240,24 +2686,30 @@ void amdgpu_vm_bo_del(struct amdgpu_device *adev,
 			*base = bo_va->base.next;
 			break;
 		}
+		if (userptr)
+			mutex_unlock(&adev->notifier_lock);
 	}
 
 	spin_lock(&vm->individual_lock);
 	list_del(&bo_va->base.vm_status);
 	spin_unlock(&vm->individual_lock);
 
+	list_for_each_entry_safe(mapping, next, &bo_va->invalids, list) {
+		if (mapping->clear_on_unmap) {
+			list_move(&mapping->list, &bo_va->valids);
+			continue;
+		}
+		list_del(&mapping->list);
+		amdgpu_vm_it_remove(mapping, &vm->va);
+		amdgpu_vm_free_mapping(adev, vm, mapping,
+				       bo_va->last_pt_update);
+	}
 	list_for_each_entry_safe(mapping, next, &bo_va->valids, list) {
 		list_del(&mapping->list);
 		amdgpu_vm_it_remove(mapping, &vm->va);
 		mapping->bo_va = NULL;
 		trace_amdgpu_vm_bo_unmap(bo_va, mapping);
 		list_add(&mapping->list, &vm->freed);
-	}
-	list_for_each_entry_safe(mapping, next, &bo_va->invalids, list) {
-		list_del(&mapping->list);
-		amdgpu_vm_it_remove(mapping, &vm->va);
-		amdgpu_vm_free_mapping(adev, vm, mapping,
-				       bo_va->last_pt_update);
 	}
 
 	dma_fence_put(bo_va->last_pt_update);
@@ -2587,6 +3039,114 @@ void amdgpu_vm_set_task_info(struct amdgpu_vm *vm)
 	get_task_comm(vm->task_info->process_name, current->group_leader);
 }
 
+/* Keep completion references independently of garbage-collected syncobj points. */
+struct amdgpu_vm_batch_state {
+	/* Protects pending completion references and the terminal error. */
+	struct mutex lock;
+	struct list_head pending;
+	int error;
+};
+
+static struct amdgpu_vm_batch_state *amdgpu_vm_batch_state_get(struct amdgpu_vm *vm)
+{
+	/* Pairs with batch_prepare() so readers see the initialized mutex and list. */
+	return smp_load_acquire(&vm->batch_state);
+}
+
+static void amdgpu_vm_batch_clear(struct amdgpu_vm_batch_state *state)
+{
+	struct amdgpu_vm_batch_entry *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, &state->pending, node) {
+		list_del(&entry->node);
+		dma_fence_put(entry->fence);
+		kfree(entry);
+	}
+}
+
+int amdgpu_vm_batch_status(struct amdgpu_vm *vm)
+{
+	struct amdgpu_vm_batch_state *state = amdgpu_vm_batch_state_get(vm);
+	struct amdgpu_vm_batch_entry *entry, *tmp;
+	int status;
+
+	if (!state)
+		return 0;
+	mutex_lock(&state->lock);
+	list_for_each_entry_safe(entry, tmp, &state->pending, node) {
+		struct dma_fence_unwrap iter;
+		struct dma_fence *fence;
+
+		status = dma_fence_get_status(entry->fence);
+		if (status < 0)
+			state->error = -EIO;
+		/* Already-completed arrays can omit errors from their children. */
+		dma_fence_unwrap_for_each(fence, &iter, entry->fence)
+			if (dma_fence_get_status(fence) < 0)
+				state->error = -EIO;
+		if (status) {
+			list_del(&entry->node);
+			dma_fence_put(entry->fence);
+			kfree(entry);
+		}
+	}
+	if (state->error)
+		amdgpu_vm_batch_clear(state);
+	status = state->error;
+	mutex_unlock(&state->lock);
+	return status;
+}
+
+int amdgpu_vm_batch_prepare(struct amdgpu_vm *vm)
+{
+	struct amdgpu_vm_batch_state *state;
+
+	dma_resv_assert_held(vm->root.bo->tbo.base.resv);
+	if (!vm->batch_state) {
+		state = kzalloc_obj(*state);
+		if (!state)
+			return -ENOMEM;
+		mutex_init(&state->lock);
+		INIT_LIST_HEAD(&state->pending);
+		/* Publish initialized state to readers outside the PD reservation. */
+		smp_store_release(&vm->batch_state, state);
+	}
+	return amdgpu_vm_batch_status(vm);
+}
+
+void amdgpu_vm_batch_error(struct amdgpu_vm *vm)
+{
+	struct amdgpu_vm_batch_state *state = amdgpu_vm_batch_state_get(vm);
+
+	mutex_lock(&state->lock);
+	state->error = -EIO;
+	amdgpu_vm_batch_clear(state);
+	mutex_unlock(&state->lock);
+}
+
+void amdgpu_vm_batch_track(struct amdgpu_vm *vm,
+			   struct amdgpu_vm_batch_entry *entry,
+			   struct dma_fence *fence)
+{
+	struct amdgpu_vm_batch_state *state = amdgpu_vm_batch_state_get(vm);
+
+	entry->fence = dma_fence_get(fence);
+	mutex_lock(&state->lock);
+	list_add_tail(&entry->node, &state->pending);
+	mutex_unlock(&state->lock);
+}
+
+static void amdgpu_vm_batch_fini(struct amdgpu_vm *vm)
+{
+	struct amdgpu_vm_batch_state *state = vm->batch_state;
+
+	if (!state)
+		return;
+	amdgpu_vm_batch_clear(state);
+	mutex_destroy(&state->lock);
+	kfree(state);
+}
+
 /**
  * amdgpu_vm_init - initialize a vm instance
  *
@@ -2607,14 +3167,17 @@ int amdgpu_vm_init(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 	int r, i;
 
 	vm->va = RB_ROOT_CACHED;
+	vm->batch_state = NULL;
 	for (i = 0; i < AMDGPU_MAX_VMHUBS; i++)
 		vm->reserved_vmid[i] = NULL;
 
 	amdgpu_vm_bo_status_init(&vm->kernel);
 	amdgpu_vm_bo_status_init(&vm->always_valid);
+	vm->sort_evicted = false;
 	spin_lock_init(&vm->individual_lock);
 	amdgpu_vm_bo_status_init(&vm->individual);
 	INIT_LIST_HEAD(&vm->freed);
+	INIT_LIST_HEAD(&vm->freed_explicit);
 	INIT_KFIFO(vm->faults);
 	spin_lock_init(&vm->stats_lock);
 
@@ -2625,7 +3188,7 @@ int amdgpu_vm_init(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 	ttm_lru_bulk_move_init(&vm->lru_bulk_move);
 
 	vm->is_compute_context = false;
-	vm->need_tlb_fence = amdgpu_userq_enabled(&adev->ddev);
+	vm->need_tlb_fence = false;
 
 	vm->use_cpu_for_update = !!(adev->vm_manager.vm_update_mode &
 				    AMDGPU_VM_USE_CPU_FOR_GFX);
@@ -2642,6 +3205,7 @@ int amdgpu_vm_init(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 		vm->update_funcs = &amdgpu_vm_sdma_funcs;
 
 	vm->last_update = dma_fence_get_stub();
+	vm->last_bind = dma_fence_get_stub();
 	vm->last_unlocked = dma_fence_get_stub();
 	vm->last_seq_flush = dma_fence_get_stub();
 	vm->last_tlb_inv = dma_fence_get_stub();
@@ -2683,17 +3247,71 @@ int amdgpu_vm_init(struct amdgpu_device *adev, struct amdgpu_vm *vm,
 
 error_free_root:
 	amdgpu_vm_pt_free_root(adev, vm);
-	amdgpu_bo_unreserve(vm->root.bo);
+	amdgpu_bo_unreserve(root_bo);
 	amdgpu_bo_unref(&root_bo);
 
 error_free_delayed:
 	dma_fence_put(vm->last_update);
+	dma_fence_put(vm->last_bind);
 	dma_fence_put(vm->last_seq_flush);
 	dma_fence_put(vm->last_tlb_inv);
 	dma_fence_put(vm->last_unlocked);
 	ttm_lru_bulk_move_fini(&adev->mman.bdev, &vm->lru_bulk_move);
 	amdgpu_vm_fini_entities(vm);
 
+	return r;
+}
+
+/**
+ * amdgpu_vm_enable_tlb_fences - prepare a VM for its first user queue
+ * @adev: amdgpu device
+ * @vm: VM whose root reservation is held
+ *
+ * Kernel queues use tlb_seq when assigning their VMID. Before user queues can
+ * bypass that submission path, finish earlier page-table writes and invalidate
+ * their translations once. Later updates then provide TLB completion fences.
+ */
+int amdgpu_vm_enable_tlb_fences(struct amdgpu_device *adev, struct amdgpu_vm *vm)
+{
+	struct dma_resv *resv = vm->root.bo->tbo.base.resv;
+	struct dma_resv_iter cursor;
+	struct drm_sched_fence *s_fence;
+	struct dma_fence *fence;
+	int r;
+
+	dma_resv_assert_held(resv);
+	if (vm->need_tlb_fence)
+		return 0;
+
+	amdgpu_vm_eviction_lock(vm);
+	r = dma_fence_wait(vm->last_bind, true);
+	if (r)
+		goto unlock;
+	r = amdgpu_vm_batch_status(vm);
+	if (r)
+		goto unlock;
+	r = dma_fence_wait(vm->last_unlocked, true);
+	if (r)
+		goto unlock;
+
+	/* Every locked SDMA update publishes its fence on the root reservation.
+	 * Do not wait for rendering or eviction fences, which can need a queue
+	 * that userspace has not created yet.
+	 */
+	dma_resv_for_each_fence(&cursor, resv, DMA_RESV_USAGE_BOOKKEEP, fence) {
+		s_fence = to_drm_sched_fence(fence);
+		if (!s_fence || s_fence->owner != AMDGPU_FENCE_OWNER_VM)
+			continue;
+		r = dma_fence_wait(fence, true);
+		if (r)
+			goto unlock;
+	}
+
+	r = amdgpu_gmc_flush_gpu_tlb_pasid(adev, vm->pasid, 2, true, 0);
+	if (!r)
+		WRITE_ONCE(vm->need_tlb_fence, true);
+unlock:
+	amdgpu_vm_eviction_unlock(vm);
 	return r;
 }
 
@@ -2723,6 +3341,13 @@ int amdgpu_vm_make_compute(struct amdgpu_device *adev, struct amdgpu_vm *vm)
 	r = amdgpu_bo_reserve(vm->root.bo, true);
 	if (r)
 		return r;
+
+	r = dma_fence_wait(vm->last_bind, false);
+	if (r)
+		goto unreserve_bo;
+	r = amdgpu_vm_batch_status(vm);
+	if (r)
+		goto unreserve_bo;
 
 	/* Update VM state */
 	vm->use_cpu_for_update = !!(adev->vm_manager.vm_update_mode &
@@ -2780,22 +3405,20 @@ void amdgpu_vm_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
 	struct amdgpu_bo_va_mapping *mapping, *tmp;
 	bool prt_fini_needed = !!adev->gmc.gmc_funcs->set_prt;
 	struct amdgpu_bo *root;
-	unsigned long flags;
 	int i;
 
 	amdgpu_amdkfd_gpuvm_destroy_cb(adev, vm);
+	amdgpu_vm_batch_fini(vm);
 
 	root = amdgpu_bo_ref(vm->root.bo);
 	amdgpu_bo_reserve(root, true);
+	dma_fence_wait(vm->last_bind, false);
 	dma_fence_wait(vm->last_unlocked, false);
 	dma_fence_put(vm->last_unlocked);
-	dma_fence_wait(vm->last_seq_flush, false);
-	/* Make sure that all fence callbacks have completed */
-	dma_fence_lock_irqsave(vm->last_seq_flush, flags);
-	dma_fence_unlock_irqrestore(vm->last_seq_flush, flags);
 	dma_fence_put(vm->last_seq_flush);
-	dma_fence_put(vm->last_tlb_inv);
 
+	/* Teardown no longer submits clears, but must release both sets. */
+	list_splice_init(&vm->freed_explicit, &vm->freed);
 	list_for_each_entry_safe(mapping, tmp, &vm->freed, list) {
 		if (mapping->flags & AMDGPU_VM_PAGE_PRT && prt_fini_needed) {
 			amdgpu_vm_prt_fini(adev, vm);
@@ -2826,6 +3449,8 @@ void amdgpu_vm_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
 	}
 
 	dma_fence_put(vm->last_update);
+	dma_fence_put(vm->last_bind);
+	dma_fence_put(vm->last_tlb_inv);
 
 	for (i = 0; i < AMDGPU_MAX_VMHUBS; i++) {
 		amdgpu_vmid_free_reserved(adev, vm, i);
@@ -3043,7 +3668,7 @@ bool amdgpu_vm_handle_fault(struct amdgpu_device *adev, u32 pasid,
 		drm_exec_fini(&exec);
 
 		if (!svm_range_restore_pages(adev, pasid, vmid,
-					     node_id, addr >> PAGE_SHIFT, ts, write_fault))
+					     node_id, addr, ts, write_fault))
 			return true;
 
 		/* Re-acquire the VM lock, could be that the VM was freed in between. */
