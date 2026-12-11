@@ -1053,21 +1053,20 @@ uint64_t amdgpu_vm_map_gart(const dma_addr_t *pages_addr, uint64_t addr)
 uint64_t amdgpu_vm_tlb_seq(struct amdgpu_vm *vm)
 {
 	struct dma_fence *fence;
-	u64 tlb_seq = 0;
+	u64 tlb_seq;
 
 	rcu_read_lock();
 	fence = dma_fence_get_rcu_safe(&vm->last_seq_flush);
 	rcu_read_unlock();
 
-	if (dma_fence_is_signaled(dma_fence_chain_contained(fence))) {
-		tlb_seq = fence->seqno;
-		dma_fence_put(fence);
-	} else {
-		do {
-			tlb_seq = to_dma_fence_chain(fence)->prev_seqno;
-			fence = dma_fence_chain_walk(fence);
-		} while (fence);
-	}
+	/* Chain nodes can complete in a different order on the two VM entities. */
+	tlb_seq = fence->seqno;
+	do {
+		if (!dma_fence_is_signaled(dma_fence_chain_contained(fence)))
+			--tlb_seq;
+		fence = dma_fence_chain_walk(fence);
+	} while (fence);
+
 	return tlb_seq + atomic64_read(&vm->completed_bind_seq);
 }
 

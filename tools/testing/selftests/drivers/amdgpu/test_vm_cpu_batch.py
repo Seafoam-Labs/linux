@@ -25,7 +25,7 @@ AMD = source_directory()
 
 
 def function(source, name):
-    match = re.search(r'^(?:static )?(?:int|void|bool)\s+' + name + r'\(.*?^\}',
+    match = re.search(r'^(?:static )?(?:int|void|bool|uint64_t)\s+' + name + r'\(.*?^\}',
                       source, re.M | re.S)
     if not match:
         raise AssertionError('Missing production function ' + name)
@@ -36,17 +36,20 @@ class VmCpuBatchTests(unittest.TestCase):
     def test_cpu_updates_and_batch_completion(self):
         cpu = (AMD / 'amdgpu_vm_cpu.c').read_text()
         vm = (AMD / 'amdgpu_vm.c').read_text()
+        sdma = (AMD / 'amdgpu_vm_sdma.c').read_text()
         cpu_functions = '\n'.join(function(cpu, name) for name in (
             'amdgpu_vm_cpu_map_table', 'amdgpu_vm_cpu_prepare',
             'amdgpu_vm_cpu_update', 'amdgpu_vm_cpu_commit'))
         vm_functions = '\n'.join(function(vm, name) for name in (
-            'amdgpu_vm_tlb_flush', 'amdgpu_vm_commit_update',
+            'amdgpu_vm_tlb_seq', 'amdgpu_vm_tlb_flush', 'amdgpu_vm_commit_update',
+            'amdgpu_vm_update_pdes',
             'amdgpu_vm_update_begin', 'amdgpu_vm_update_pages',
             'amdgpu_vm_update_end', 'amdgpu_vm_update_range',
             'amdgpu_vm_clear_freed_list', 'amdgpu_vm_clear_freed',
             'amdgpu_vm_bo_update_internal', 'amdgpu_vm_bo_update',
             'amdgpu_vm_bo_can_batch', 'amdgpu_vm_bo_update_batch'))
         program = HARNESS.replace('ACTUAL_CPU', cpu_functions).replace('ACTUAL_VM', vm_functions)
+        program = program.replace('ACTUAL_SDMA', function(sdma, 'amdgpu_vm_sdma_commit'))
         args = '&device, &vm, bos' + (', false' if 'struct xarray *bos, bool flush_tlb' in vm else '')
         program = program.replace('BO_BATCH_CALL', 'amdgpu_vm_bo_update_batch(' + args + ')')
         command = shlex.split(os.environ.get('CC', 'cc'))
@@ -108,6 +111,13 @@ typedef uint64_t dma_addr_t;
 #define DMA_RESV_USAGE_BOOKKEEP 3
 #define MAX_SCHEDULE_TIMEOUT 0x7fffffff
 #define trace_amdgpu_vm_set_ptes(...) ((void)0)
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
+#define dma_fence_get_rcu_safe(p) dma_fence_get(*(p))
+#define atomic64_read(p) (*(p))
+#define DRM_SCHED_FENCE_DONT_PIPELINE 0
+#define set_bit(bit, addr) (*(addr) |= 1ul << (bit))
+#define AMDGPU_KERNEL_JOB_ID_VM_UPDATE_PDES 2
 #define atomic64_inc_return(p) (++*(p))
 #define rcu_dereference_protected(p, held) (p)
 #define rcu_assign_pointer(p, v) ((p) = (v))
@@ -145,8 +155,9 @@ static void list_splice_init(struct list_head *source, struct list_head *target)
 static unsigned list_count(const struct list_head *head)
 { unsigned count = 0; for (struct list_head *node = head->next; node != head; node = node->next) ++count; return count; }
 
-struct dma_fence { unsigned refs; bool signaled, is_chain; u64 seqno; };
-struct dma_fence_chain { struct dma_fence base; struct dma_fence *prev, *fence; };
+struct dma_fence { unsigned refs; bool signaled, is_chain; u64 seqno; unsigned long flags; };
+struct dma_fence_chain { struct dma_fence base; struct dma_fence *prev, *fence; u64 prev_seqno; };
+#define to_dma_fence_chain(f) container_of(f, struct dma_fence_chain, base)
 struct dma_resv { unsigned unused; };
 struct dma_buf { void *priv; };
 struct dma_buf_attachment { struct dma_buf *dmabuf; };
@@ -158,6 +169,7 @@ struct amdgpu_bo { unsigned flags; bool always_valid; u64 *mapping;
 struct amdgpu_bo_vm { struct amdgpu_bo bo; };
 struct amdgpu_bo_va_mapping { struct list_head list; u64 start, last, offset, flags; bool freed; };
 struct amdgpu_vm;
+struct amdgpu_vm_bo_base { struct list_head vm_status; bool moved; };
 struct amdgpu_bo_va { struct { struct amdgpu_bo *bo; struct amdgpu_vm *vm; bool moved; } base; bool cleared, is_xgmi; struct list_head invalids, valids; unsigned id, done; struct dma_fence *last_pt_update; };
 struct amdgpu_device { struct { u64 vram_base_offset; } vm_manager;
     struct { struct { unsigned num_physical_nodes; } xgmi; bool override_pte; } gmc;
@@ -172,7 +184,8 @@ struct amdgpu_vm_update_funcs {
 };
 struct amdgpu_vm {
     bool use_cpu_for_update, evicting, need_tlb_fence;
-    u64 tlb_seq;
+    u64 tlb_seq, completed_bind_seq;
+    struct { struct list_head needs_update; } kernel;
     struct { struct amdgpu_bo *bo; } root;
     struct dma_fence *last_unlocked, *last_seq_flush, *last_tlb_inv, *last_update;
     const struct amdgpu_vm_update_funcs *update_funcs;
@@ -183,6 +196,7 @@ struct amdgpu_vm_update_params {
     struct amdgpu_vm *vm;
     bool immediate, unlocked, needs_flush, override_pte;
     u64 k_job_id;
+    struct dma_fence *last_fence;
     dma_addr_t *pages_addr;
     struct list_head tlb_flush_waitlist;
 };
@@ -234,6 +248,7 @@ static void dma_fence_chain_init(struct dma_fence_chain *c, struct dma_fence *pr
                                  struct dma_fence *f, u64 seqno)
 {
     c->base = (struct dma_fence){.refs = 1, .is_chain = true, .seqno = seqno};
+    c->prev_seqno = prev && prev->is_chain ? prev->seqno : 0;
     c->prev = prev;
     c->fence = f;
 }
@@ -336,6 +351,28 @@ static void amdgpu_vm_bo_update_done(struct amdgpu_bo_va *va, bool clear)
     ++va->done;
 }
 
+/* The preceding SDMA job was submitted at rollover. There is no final IB. */
+static void amdgpu_vm_sdma_submit(struct amdgpu_vm_update_params *p) {}
+ACTUAL_SDMA
+static struct dma_fence *directory_fence;
+static unsigned directory_calls, fail_directory;
+static int prepare_dirs(struct amdgpu_vm_update_params *p, struct amdgpu_sync *sync)
+{
+    assert(p->k_job_id == AMDGPU_KERNEL_JOB_ID_VM_UPDATE_PDES && !sync);
+    return 0;
+}
+static void amdgpu_vm_assert_locked(struct amdgpu_vm *v) { assert(v == &vm); }
+static int amdgpu_vm_pde_update(struct amdgpu_vm_update_params *p, struct amdgpu_vm_bo_base *entry)
+{
+    if (++directory_calls == fail_directory) return -ENOMEM;
+    dma_fence_put(p->last_fence);
+    p->last_fence = dma_fence_get(directory_fence);
+    return 0;
+}
+static void amdgpu_vm_bo_idle(struct amdgpu_vm_bo_base *entry) { list_del(&entry->vm_status); }
+static const struct amdgpu_vm_update_funcs sdma_ops = {
+    .prepare = prepare_dirs, .commit = amdgpu_vm_sdma_commit,
+};
 ACTUAL_CPU
 
 static int counted_prepare(struct amdgpu_vm_update_params *p, struct amdgpu_sync *sync)
@@ -655,8 +692,79 @@ static void mixed_retirement_batches(void)
     }
 }
 
+static void sdma_completions(void)
+{
+    for (unsigned first = 0; first < 3; ++first) {
+        for (unsigned second = 0; second < 3; ++second) {
+            if (first == second) continue;
+            unsigned order[] = {first, second, 3 - first - second};
+            struct dma_fence jobs[3] = {0};
+            struct amdgpu_vm_update_params p = {.vm = &vm, .needs_flush = true};
+            struct dma_fence_chain *chain;
+
+            init();
+            vm.update_funcs = &sdma_ops;
+            vm.use_cpu_for_update = false;
+            assert(amdgpu_vm_tlb_seq(&vm) == 0);
+            for (unsigned i = 0; i < 3; ++i) {
+                struct dma_fence *output = dma_fence_get(&old_fence);
+                p.immediate = i != 0;
+                p.last_fence = dma_fence_get(&jobs[i]);
+                chain = dma_fence_chain_alloc();
+                assert(!amdgpu_vm_commit_update(&p, i == 2 ? NULL : &output, &chain));
+                assert(!chain && !p.last_fence && amdgpu_vm_tlb_seq(&vm) == 0);
+                assert(output == (i == 0 ? &jobs[0] : &old_fence));
+                assert(jobs[i].flags == (i == 0));
+                dma_fence_put(output);
+            }
+            chain = dma_fence_chain_alloc();
+            assert(!amdgpu_vm_commit_update(&p, &vm.last_update, &chain));
+            assert(chain && vm.tlb_seq == 3 && vm.last_update == &old_fence);
+            dma_fence_chain_free(chain);
+            ++vm.completed_bind_seq;
+            for (unsigned i = 0; i < 3; ++i) {
+                jobs[order[i]].signaled = true;
+                assert(amdgpu_vm_tlb_seq(&vm) == i + 2);
+                assert(amdgpu_vm_tlb_seq(&vm) == i + 2);
+            }
+            finish();
+            for (unsigned i = 0; i < 3; ++i) assert(!jobs[i].refs);
+        }
+    }
+}
+
+static void directory_updates(void)
+{
+    for (unsigned fail = 0; fail <= 2; ++fail) {
+        for (unsigned immediate = 0; immediate < 2; ++immediate) {
+            struct amdgpu_vm_bo_base entries[2] = {{.moved = true}, {.moved = true}};
+            struct dma_fence job = {0};
+
+            init();
+            vm.update_funcs = &sdma_ops;
+            vm.use_cpu_for_update = false;
+            INIT_LIST_HEAD(&vm.kernel.needs_update);
+            for (unsigned i = 0; i < 2; ++i)
+                list_add_tail(&entries[i].vm_status, &vm.kernel.needs_update);
+            directory_fence = &job;
+            directory_calls = 0;
+            fail_directory = fail;
+            assert(amdgpu_vm_update_pdes(&device, &vm, immediate) == (fail ? -ENOMEM : 0));
+            assert(list_count(&vm.kernel.needs_update) == (fail ? 2 : 0));
+            assert(vm.last_update == (fail == 1 || immediate ? &old_fence : &job));
+            assert(amdgpu_vm_tlb_seq(&vm) == 0 && vm.tlb_seq == (fail != 1));
+            job.signaled = true;
+            assert(amdgpu_vm_tlb_seq(&vm) == (fail != 1));
+            finish();
+            assert(!job.refs);
+        }
+    }
+}
+
 int main(void)
 {
+    directory_updates();
+    sdma_completions();
     range_mapping();
     clear_batches();
     clear_failures();
