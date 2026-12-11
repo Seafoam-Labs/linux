@@ -4373,11 +4373,7 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
 		    acrtc_attach->pflip_status == AMDGPU_FLIP_SUBMITTED &&
 		    acrtc_attach->event) {
 			drm_crtc_accurate_vblank_count(&acrtc_attach->base);
-			drm_crtc_send_vblank_event(&acrtc_attach->base,
-						   acrtc_attach->event);
-			acrtc_attach->event = NULL;
-			drm_crtc_vblank_put(&acrtc_attach->base);
-			acrtc_attach->pflip_status = AMDGPU_FLIP_NONE;
+			amdgpu_dm_crtc_complete_flip(acrtc_attach);
 		}
 		spin_unlock_irqrestore(&pcrtc->dev->event_lock, flags);
 	}

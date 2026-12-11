@@ -32,6 +32,7 @@ void amdgpu_dm_crtc_set_static_screen_optimze(
 	struct dc_stream_state *stream,
 	bool sso_enable, bool allow_sr_entry);
 
+void amdgpu_dm_crtc_complete_flip(struct amdgpu_crtc *acrtc);
 void amdgpu_dm_crtc_handle_vblank(struct amdgpu_crtc *acrtc);
 
 bool amdgpu_dm_crtc_modeset_required(struct drm_crtc_state *crtc_state,

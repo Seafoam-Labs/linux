@@ -2074,12 +2074,8 @@ static void dm_crtc_high_irq_handler(struct amdgpu_device *adev,
 	if (is_dcn && acrtc->pflip_status == AMDGPU_FLIP_SUBMITTED &&
 	    acrtc->event) {
 
-		if (!dc_get_flip_pending_on_otg(adev->dm.dc, acrtc->otg_inst)) {
-			drm_crtc_send_vblank_event(&acrtc->base, acrtc->event);
-			acrtc->event = NULL;
-			drm_crtc_vblank_put(&acrtc->base);
-			acrtc->pflip_status = AMDGPU_FLIP_NONE;
-		}
+		if (!dc_get_flip_pending_on_otg(adev->dm.dc, acrtc->otg_inst))
+			amdgpu_dm_crtc_complete_flip(acrtc);
 		/*
 		 * If the flip is still pending, leave it armed and
 		 * retry on the next vupdate.
