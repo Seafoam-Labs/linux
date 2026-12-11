@@ -426,6 +426,7 @@ struct amdgpu_vm {
 
 	/* Last TLB seq/fence */
 	atomic64_t		tlb_seq;
+	/* Explicit bind completions can advance outside eviction_lock. */
 	atomic64_t		completed_bind_seq;
 	struct dma_fence __rcu	*last_seq_flush;
 	atomic64_t		kfd_last_flushed_seq;
