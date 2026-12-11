@@ -186,7 +186,7 @@ struct amdgpu_vm {
     unsigned va; struct { struct list_head needs_update; } kernel;
     struct list_head freed, freed_explicit;
     struct amdgpu_vm_batch_state *batch_state;
-    u64 tlb_seq;
+    u64 tlb_seq, completed_bind_seq;
 };
 struct amdgpu_device { bool debug_vm, userq; void *dev; struct { u64 max_pfn; } vm_manager; };
 struct drm_device { struct amdgpu_device *adev; };
@@ -1211,11 +1211,11 @@ static void explicit_completion_tests(void)
         assert(!run(&a) && published == 1 && !dependency_stage);
         assert(priv.vm.last_update == &leaves[4] && prt.last_pt_update == &leaves[6]);
         assert(first_syncobj.fence == priv.vm.last_bind && pending_callbacks);
-        assert(!dma_fence_is_signaled(first_syncobj.fence) && priv.vm.tlb_seq == 1);
+        assert(!dma_fence_is_signaled(first_syncobj.fence) && !priv.vm.completed_bind_seq && priv.vm.tlb_seq == 1);
         leaves[0].error = failure ? -EIO : 0;
         leaves[0].signaled = true;
         pump_callbacks();
-        assert(dma_fence_is_signaled(first_syncobj.fence) && priv.vm.tlb_seq == 2);
+        assert(dma_fence_is_signaled(first_syncobj.fence) && priv.vm.completed_bind_seq == 1 && priv.vm.tlb_seq == 1);
         assert(amdgpu_vm_batch_status(&priv.vm) == (failure ? -EIO : 0));
         cleanup();
     }

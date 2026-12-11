@@ -57,7 +57,6 @@ typedef uint64_t dma_addr_t;
 #define DMA_RESV_USAGE_KERNEL 0
 #define MAX_SCHEDULE_TIMEOUT 0x7fffffff
 #define trace_amdgpu_vm_set_ptes(...) ((void)0)
-#define atomic64_inc(p) (++*(p))
 struct dma_fence { unsigned refs; bool signaled; };
 struct dma_resv { unsigned unused; };
 struct amdgpu_bo { unsigned flags; u64 *mapping; struct { struct { struct dma_resv *resv; } base; } tbo; };
@@ -126,7 +125,7 @@ static void waits_and_writes(void)
         struct amdgpu_sync sync;
         if (failure == 1) sync_error = -EINTR;
         if (failure == 2) resv_error = -EINTR;
-        int r = amdgpu_vm_cpu_prepare(&p, &sync, 0);
+        int r = amdgpu_vm_cpu_prepare(&p, &sync);
         if (!r) r = amdgpu_vm_cpu_update(&p, &table, 8, 0x10000, 3, 4096, 1);
         assert(r == (failure ? -EINTR : 0));
         assert(writes == (failure ? 0 : 3));
@@ -136,7 +135,7 @@ static void waits_and_writes(void)
     }
     init();
     struct amdgpu_vm_update_params p = {.adev = &device, .vm = &vm};
-    assert(!amdgpu_vm_cpu_prepare(&p, NULL, 0) && !sync_waits);
+    assert(!amdgpu_vm_cpu_prepare(&p, NULL) && !sync_waits);
     assert(!amdgpu_vm_cpu_map_table(&table));
     assert(table.bo.flags & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
     kmap_error = -ENOMEM;
@@ -152,7 +151,7 @@ static void gart_and_overrides(void)
             struct amdgpu_vm_update_params p = {.adev = &device, .vm = &vm,
                 .pages_addr = paged ? pages : NULL, .override_pte = override};
             struct amdgpu_sync sync;
-            assert(!amdgpu_vm_cpu_prepare(&p, &sync, 0));
+            assert(!amdgpu_vm_cpu_prepare(&p, &sync));
             assert(!amdgpu_vm_cpu_update(&p, &table, 0, 0, 3, 4096, 1));
             for (unsigned i = 0; i < 3; ++i)
                 assert(entries[i] == ((paged ? pages[i] : i * 4096) | 1 | (override ? 0x80 : 0)));
@@ -175,7 +174,7 @@ static void completion_ordering(void)
                 publishing = true;
                 assert(!amdgpu_vm_cpu_commit(&p, &fence));
                 publishing = false;
-                assert(barriers == 1 && flushes == !reset && vm.tlb_seq == flush);
+                assert(barriers == 1 && flushes == !reset && vm.tlb_seq == 0);
                 assert(fence == &stub && fence->signaled && !old.refs);
                 dma_fence_put(fence);
                 ++cases;

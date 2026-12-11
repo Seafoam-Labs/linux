@@ -40,7 +40,7 @@ class VmCpuBatchTests(unittest.TestCase):
             'amdgpu_vm_cpu_map_table', 'amdgpu_vm_cpu_prepare',
             'amdgpu_vm_cpu_update', 'amdgpu_vm_cpu_commit'))
         vm_functions = '\n'.join(function(vm, name) for name in (
-            'amdgpu_vm_tlb_seq_cb', 'amdgpu_vm_tlb_flush',
+            'amdgpu_vm_tlb_flush', 'amdgpu_vm_commit_update',
             'amdgpu_vm_update_begin', 'amdgpu_vm_update_pages',
             'amdgpu_vm_update_end', 'amdgpu_vm_update_range',
             'amdgpu_vm_clear_freed_list', 'amdgpu_vm_clear_freed',
@@ -108,7 +108,9 @@ typedef uint64_t dma_addr_t;
 #define DMA_RESV_USAGE_BOOKKEEP 3
 #define MAX_SCHEDULE_TIMEOUT 0x7fffffff
 #define trace_amdgpu_vm_set_ptes(...) ((void)0)
-#define atomic64_inc(p) (++*(p))
+#define atomic64_inc_return(p) (++*(p))
+#define rcu_dereference_protected(p, held) (p)
+#define rcu_assign_pointer(p, v) ((p) = (v))
 
 enum amdgpu_sync_mode { AMDGPU_SYNC_EXPLICIT, AMDGPU_SYNC_EQ_OWNER, AMDGPU_SYNC_EXPLICIT_UNMAP };
 struct list_head { struct list_head *next, *prev; };
@@ -143,9 +145,8 @@ static void list_splice_init(struct list_head *source, struct list_head *target)
 static unsigned list_count(const struct list_head *head)
 { unsigned count = 0; for (struct list_head *node = head->next; node != head; node = node->next) ++count; return count; }
 
-struct dma_fence;
-struct dma_fence_cb { void (*fn)(struct dma_fence *, struct dma_fence_cb *); };
-struct dma_fence { unsigned refs; bool signaled; struct dma_fence_cb *cb; };
+struct dma_fence { unsigned refs; bool signaled, is_chain; u64 seqno; };
+struct dma_fence_chain { struct dma_fence base; struct dma_fence *prev, *fence; };
 struct dma_resv { unsigned unused; };
 struct dma_buf { void *priv; };
 struct dma_buf_attachment { struct dma_buf *dmabuf; };
@@ -165,7 +166,7 @@ struct amdgpu_device { struct { u64 vram_base_offset; } vm_manager;
 struct amdgpu_sync { bool initialized; };
 struct amdgpu_vm_update_params;
 struct amdgpu_vm_update_funcs {
-    int (*prepare)(struct amdgpu_vm_update_params *, struct amdgpu_sync *, u64);
+    int (*prepare)(struct amdgpu_vm_update_params *, struct amdgpu_sync *);
     int (*update)(struct amdgpu_vm_update_params *, struct amdgpu_bo_vm *, u64, u64, unsigned, uint32_t, u64);
     int (*commit)(struct amdgpu_vm_update_params *, struct dma_fence **);
 };
@@ -181,11 +182,11 @@ struct amdgpu_vm_update_params {
     struct amdgpu_device *adev;
     struct amdgpu_vm *vm;
     bool immediate, unlocked, needs_flush, override_pte;
+    u64 k_job_id;
     dma_addr_t *pages_addr;
     struct list_head tlb_flush_waitlist;
 };
-struct amdgpu_vm_tlb_seq_struct { struct amdgpu_vm *vm; struct dma_fence_cb cb; };
-struct amdgpu_vm_update_batch { struct amdgpu_vm_update_params params; struct amdgpu_vm_tlb_seq_struct *tlb_cb; int idx; };
+struct amdgpu_vm_update_batch { struct amdgpu_vm_update_params params; struct dma_fence_chain *chain; int idx; };
 struct xarray { unsigned count; struct amdgpu_bo_va *entries[4]; };
 #define xa_for_each(xa, index, entry) \
     for ((index) = 0; (index) < (xa)->count && ((entry) = (xa)->entries[index]); (index)++)
@@ -209,17 +210,49 @@ static u64 entries[32];
 static void *allocate(size_t bytes)
 { if (fail_alloc) return NULL; void *p = malloc(bytes); assert(p); ++live_allocations; return p; }
 static void release(void *p) { if (p) { assert(live_allocations); --live_allocations; free(p); } }
-#define kmalloc_obj(obj) allocate(sizeof(obj))
-#define kfree release
+#define dma_fence_chain_alloc() allocate(sizeof(struct dma_fence_chain))
+#define dma_fence_chain_free release
 static struct dma_fence *dma_fence_get(struct dma_fence *f) { if (f) ++f->refs; return f; }
-static void dma_fence_put(struct dma_fence *f) { if (f) { assert(f->refs); --f->refs; } }
+static void dma_fence_put(struct dma_fence *f)
+{
+    if (!f) return;
+    assert(f->refs);
+    if (!--f->refs && f->is_chain) {
+        struct dma_fence_chain *chain = container_of(f, struct dma_fence_chain, base);
+        dma_fence_put(chain->prev);
+        dma_fence_put(chain->fence);
+        release(chain);
+    }
+}
 static struct dma_fence *dma_fence_get_stub(void) { return dma_fence_get(&stub); }
 static bool dma_fence_is_signaled(struct dma_fence *f) { return !f || f->signaled; }
-static int dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
-                                  void (*fn)(struct dma_fence *, struct dma_fence_cb *))
-{ if (f->signaled) return -ENOENT; assert(!f->cb); cb->fn = fn; f->cb = cb; return 0; }
-static void signal_fence(struct dma_fence *f)
-{ f->signaled = true; if (f->cb) { struct dma_fence_cb *cb = f->cb; f->cb = NULL; cb->fn(f, cb); } }
+static struct dma_fence *dma_fence_chain_contained(struct dma_fence *f)
+{
+    return f->is_chain ? container_of(f, struct dma_fence_chain, base)->fence : f;
+}
+static void dma_fence_chain_init(struct dma_fence_chain *c, struct dma_fence *prev,
+                                 struct dma_fence *f, u64 seqno)
+{
+    c->base = (struct dma_fence){.refs = 1, .is_chain = true, .seqno = seqno};
+    c->prev = prev;
+    c->fence = f;
+}
+static struct dma_fence *dma_fence_chain_walk(struct dma_fence *f)
+{
+    struct dma_fence *next = NULL;
+
+    if (f->is_chain) {
+        struct dma_fence_chain *c = container_of(f, struct dma_fence_chain, base);
+        while ((next = c->prev) && dma_fence_is_signaled(dma_fence_chain_contained(next))) {
+            c->prev = next->is_chain ?
+                dma_fence_get(container_of(next, struct dma_fence_chain, base)->prev) : NULL;
+            dma_fence_put(next);
+        }
+        next = dma_fence_get(c->prev);
+    }
+    dma_fence_put(f);
+    return next;
+}
 static int amdgpu_vm_tlb_fence_create(struct amdgpu_device *adev, struct amdgpu_vm *v,
                                       struct dma_fence *dependency, struct dma_fence **out)
 {
@@ -305,8 +338,8 @@ static void amdgpu_vm_bo_update_done(struct amdgpu_bo_va *va, bool clear)
 
 ACTUAL_CPU
 
-static int counted_prepare(struct amdgpu_vm_update_params *p, struct amdgpu_sync *sync, u64 id)
-{ ++prepares; return amdgpu_vm_cpu_prepare(p, sync, id); }
+static int counted_prepare(struct amdgpu_vm_update_params *p, struct amdgpu_sync *sync)
+{ assert(p->k_job_id == AMDGPU_KERNEL_JOB_ID_VM_UPDATE_RANGE); ++prepares; return amdgpu_vm_cpu_prepare(p, sync); }
 static int counted_commit(struct amdgpu_vm_update_params *p, struct dma_fence **f)
 { ++commits; return commit_error ? commit_error : amdgpu_vm_cpu_commit(p, f); }
 static const struct amdgpu_vm_update_funcs funcs = {
