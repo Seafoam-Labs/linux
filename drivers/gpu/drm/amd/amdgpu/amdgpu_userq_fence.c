@@ -44,9 +44,35 @@ static inline struct amdgpu_userq_fence *to_amdgpu_userq_fence(struct dma_fence 
 	return container_of(f, struct amdgpu_userq_fence, base);
 }
 
+bool amdgpu_userq_fence_is_same_device(struct amdgpu_device *adev,
+				       struct dma_fence *f)
+{
+	struct amdgpu_userq_fence *fence = to_amdgpu_userq_fence(f);
+
+	return fence && fence->fence_drv->adev == adev;
+}
+
 static u64 amdgpu_userq_fence_read(struct amdgpu_userq_fence_driver *fence_drv)
 {
-	return le64_to_cpu(*fence_drv->cpu_addr);
+	return le64_to_cpu(READ_ONCE(*fence_drv->cpu_addr));
+}
+
+bool amdgpu_userq_fence_has_pending(struct amdgpu_usermode_queue *queue,
+				    u64 *progress)
+{
+	struct amdgpu_userq_fence_driver *drv = queue->fence_drv;
+	struct amdgpu_userq_fence *fence;
+	unsigned long flags;
+	bool pending = false;
+
+	spin_lock_irqsave(&drv->fence_list_lock, flags);
+	*progress = amdgpu_userq_fence_read(drv);
+	if (!list_empty(&drv->fences)) {
+		fence = list_last_entry(&drv->fences, struct amdgpu_userq_fence, link);
+		pending = *progress < fence->base.seqno;
+	}
+	spin_unlock_irqrestore(&drv->fence_list_lock, flags);
+	return pending;
 }
 
 static void
@@ -57,7 +83,7 @@ amdgpu_userq_fence_write(struct amdgpu_userq_fence_driver *fence_drv,
 		*fence_drv->cpu_addr = cpu_to_le64(seq);
 }
 
-int amdgpu_userq_fence_driver_alloc(struct amdgpu_device *adev,
+int amdgpu_userq_fence_driver_alloc(struct amdgpu_device *adev, u64 client_id,
 				    struct amdgpu_userq_fence_driver **fence_drv_req)
 {
 	struct amdgpu_userq_fence_driver *fence_drv;
@@ -84,6 +110,7 @@ int amdgpu_userq_fence_driver_alloc(struct amdgpu_device *adev,
 	spin_lock_init(&fence_drv->fence_list_lock);
 
 	fence_drv->adev = adev;
+	fence_drv->client_id = client_id;
 	fence_drv->context = dma_fence_context_alloc(1);
 	get_task_comm(fence_drv->timeline_name, current);
 
@@ -383,8 +410,10 @@ static int amdgpu_userq_fence_read_wptr(struct amdgpu_device *adev,
 		if (unlikely(ret))
 			goto lock_error;
 
-		mapping = amdgpu_vm_bo_lookup_mapping(queue->vm, addr >> PAGE_SHIFT);
-		if (!mapping) {
+		mapping = amdgpu_vm_bo_lookup_mapping(queue->vm, addr);
+		/* Imported dma-bufs can't be CPU mapped with amdgpu_bo_kmap(). */
+		if (!mapping || !mapping->bo_va->base.bo ||
+		    drm_gem_is_imported(&mapping->bo_va->base.bo->tbo.base)) {
 			ret = -EINVAL;
 			goto lock_error;
 		}
@@ -467,9 +496,13 @@ int amdgpu_userq_signal_ioctl(struct drm_device *dev, void *data,
 
 	struct drm_gem_object **gobj_write, **gobj_read;
 	u32 *syncobj_handles, num_syncobj_handles;
+	u64 *syncobj_points;
 	struct amdgpu_usermode_queue *queue;
 	struct amdgpu_userq_fence *fence;
-	struct drm_syncobj **syncobj;
+	struct {
+		struct drm_syncobj *syncobj;
+		struct dma_fence_chain *chain;
+	} *syncobj;
 	struct drm_exec exec;
 	void __user *ptr;
 	int r, i, entry;
@@ -489,18 +522,39 @@ int amdgpu_userq_signal_ioctl(struct drm_device *dev, void *data,
 	if (IS_ERR(syncobj_handles))
 		return PTR_ERR(syncobj_handles);
 
+	if (args->syncobj_points) {
+		ptr = u64_to_user_ptr(args->syncobj_points);
+		syncobj_points = memdup_array_user(ptr, num_syncobj_handles,
+					    sizeof(u64));
+		if (IS_ERR(syncobj_points)) {
+			r = PTR_ERR(syncobj_points);
+			goto free_syncobj_handles;
+		}
+	} else {
+		syncobj_points = NULL;
+	}
+
 	syncobj = kmalloc_array(num_syncobj_handles, sizeof(*syncobj),
 				GFP_KERNEL);
 	if (!syncobj) {
 		r = -ENOMEM;
-		goto free_syncobj_handles;
+		goto free_syncobj_points;
 	}
 
 	for (entry = 0; entry < num_syncobj_handles; entry++) {
-		syncobj[entry] = drm_syncobj_find(filp, syncobj_handles[entry]);
-		if (!syncobj[entry]) {
+		syncobj[entry].chain = NULL;
+		syncobj[entry].syncobj = drm_syncobj_find(filp, syncobj_handles[entry]);
+		if (!syncobj[entry].syncobj) {
 			r = -ENOENT;
 			goto free_syncobj;
+		}
+		if (syncobj_points && syncobj_points[entry]) {
+			syncobj[entry].chain = dma_fence_chain_alloc();
+			if (!syncobj[entry].chain) {
+				drm_syncobj_put(syncobj[entry].syncobj);
+				r = -ENOMEM;
+				goto free_syncobj;
+			}
 		}
 	}
 
@@ -525,18 +579,35 @@ int amdgpu_userq_signal_ioctl(struct drm_device *dev, void *data,
 	if (r)
 		goto put_queue;
 
-	r = amdgpu_userq_fence_alloc(queue, &fence);
+	/* Keep queue cancellation and fence creation serialized. */
+	r = amdgpu_userq_ensure_ev_fence(&fpriv->userq_mgr, &fpriv->evf_mgr);
 	if (r)
 		goto put_queue;
+	mutex_lock(&queue->state_mutex);
+	if (READ_ONCE(queue->hang_detect_stopped) ||
+	    queue->state == AMDGPU_USERQ_STATE_HUNG ||
+	    queue->state == AMDGPU_USERQ_STATE_INVALID_VA ||
+	    queue->state == AMDGPU_USERQ_STATE_CANCELED ||
+	    (queue->last_fence && dma_fence_get_status(queue->last_fence) < 0)) {
+		mutex_unlock(&queue->state_mutex);
+		mutex_unlock(&userq_mgr->userq_mutex);
+		r = -ECANCELED;
+		goto put_queue;
+	}
 
-	/* We are here means UQ is active, make sure the eviction fence is valid */
-	amdgpu_userq_ensure_ev_fence(&fpriv->userq_mgr, &fpriv->evf_mgr);
+	r = amdgpu_userq_fence_alloc(queue, &fence);
+	if (r) {
+		mutex_unlock(&queue->state_mutex);
+		mutex_unlock(&userq_mgr->userq_mutex);
+		goto put_queue;
+	}
 
 	/* Create the new fence */
 	amdgpu_userq_fence_init(queue, fence, wptr);
 
 	trace_amdgpu_userq_emit_fence(dev->dev, queue, fence);
 
+	mutex_unlock(&queue->state_mutex);
 	mutex_unlock(&userq_mgr->userq_mutex);
 
 	/*
@@ -570,8 +641,15 @@ int amdgpu_userq_signal_ioctl(struct drm_device *dev, void *data,
 		dma_resv_add_fence(gobj_write[i]->resv, &fence->base,
 				   DMA_RESV_USAGE_WRITE);
 
-	for (i = 0; i < num_syncobj_handles; i++)
-		drm_syncobj_replace_fence(syncobj[i], &fence->base);
+	for (i = 0; i < num_syncobj_handles; i++) {
+		if (syncobj[i].chain) {
+			drm_syncobj_add_point(syncobj[i].syncobj, syncobj[i].chain,
+					   &fence->base, syncobj_points[i]);
+			syncobj[i].chain = NULL;
+		} else {
+			drm_syncobj_replace_fence(syncobj[i].syncobj, &fence->base);
+		}
+	}
 
 exec_fini:
 	/* drop the reference acquired in fence creation function */
@@ -589,13 +667,27 @@ put_gobj_read:
 		drm_gem_object_put(gobj_read[i]);
 	kvfree(gobj_read);
 free_syncobj:
-	while (entry-- > 0)
-		drm_syncobj_put(syncobj[entry]);
+	while (entry-- > 0) {
+		drm_syncobj_put(syncobj[entry].syncobj);
+		dma_fence_chain_free(syncobj[entry].chain);
+	}
 	kfree(syncobj);
+free_syncobj_points:
+	kfree(syncobj_points);
 free_syncobj_handles:
 	kfree(syncobj_handles);
 
 	return r;
+}
+
+/* Match the CS owner policy only for implicit UserQ dependencies. */
+static bool amdgpu_userq_fence_is_same_client(struct dma_fence *fence,
+					      struct drm_file *filp)
+{
+	struct amdgpu_userq_fence *userq_fence = to_amdgpu_userq_fence(fence);
+
+	/* The copied ID stays unique after the DRM file is closed. */
+	return userq_fence && userq_fence->fence_drv->client_id == filp->client_id;
 }
 
 /* Count the number of expected fences so userspace can alloc a buffer */
@@ -650,6 +742,9 @@ amdgpu_userq_wait_count_fences(struct drm_file *filp,
 	/* TODO: It is actually not necessary to lock them */
 	num_read_bo_handles = wait_info->num_bo_read_handles;
 	num_write_bo_handles = wait_info->num_bo_write_handles;
+	if (!num_read_bo_handles && !num_write_bo_handles)
+		goto set_count;
+
 	drm_exec_init(&exec, DRM_EXEC_INTERRUPTIBLE_WAIT | DRM_EXEC_IGNORE_DUPLICATES,
 		      num_read_bo_handles + num_write_bo_handles);
 
@@ -674,7 +769,8 @@ amdgpu_userq_wait_count_fences(struct drm_file *filp,
 
 		dma_resv_for_each_fence(&resv_cursor, gobj_read[i]->resv,
 					DMA_RESV_USAGE_READ, fence)
-			num_fences++;
+			if (!amdgpu_userq_fence_is_same_client(fence, filp))
+				num_fences++;
 	}
 
 	/* Count write fences */
@@ -684,14 +780,16 @@ amdgpu_userq_wait_count_fences(struct drm_file *filp,
 
 		dma_resv_for_each_fence(&resv_cursor, gobj_write[i]->resv,
 					DMA_RESV_USAGE_WRITE, fence)
-			num_fences++;
+			if (!amdgpu_userq_fence_is_same_client(fence, filp))
+				num_fences++;
 	}
 
+	drm_exec_fini(&exec);
+set_count:
 	wait_info->num_fences = min(num_fences, USHRT_MAX);
-	r = 0;
+	return 0;
 
 error_unlock:
-	/* Unlock all the GEM objects */
 	drm_exec_fini(&exec);
 	return r;
 }
@@ -699,11 +797,22 @@ error_unlock:
 static int
 amdgpu_userq_wait_add_fence(struct drm_amdgpu_userq_wait *wait_info,
 			    struct dma_fence **fences, unsigned int *num_fences,
-			    struct dma_fence *fence)
+			    struct dma_fence *fence, bool propagate_error)
 {
+	int r;
+
+	r = propagate_error ? dma_fence_get_status(fence) : 0;
+	if (r < 0)
+		return r;
+
 	/* As fallback shouldn't userspace allocate enough space */
-	if (*num_fences >= wait_info->num_fences)
-		return dma_fence_wait(fence, true);
+	if (*num_fences >= wait_info->num_fences) {
+		r = dma_fence_wait(fence, true);
+		if (r)
+			return r;
+		r = propagate_error ? dma_fence_get_status(fence) : 0;
+		return r < 0 ? r : 0;
+	}
 
 	fences[(*num_fences)++] = dma_fence_get(fence);
 	return 0;
@@ -725,7 +834,7 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 	struct dma_fence **fences, *fence, *f;
 	struct dma_fence_unwrap iter;
 	int num_points, num_syncobj;
-	unsigned int num_fences = 0;
+	unsigned int num_fences = 0, num_explicit_fences;
 	struct drm_exec exec;
 	int i, cnt, r;
 
@@ -753,8 +862,9 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 
 		dma_fence_unwrap_for_each(f, &iter, fence) {
 			r = amdgpu_userq_wait_add_fence(wait_info, fences,
-							&num_fences, f);
+							&num_fences, f, true);
 			if (r) {
+				dma_fence_put(iter.chain);
 				dma_fence_put(fence);
 				goto free_fences;
 			}
@@ -775,16 +885,22 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 			goto free_fences;
 
 		r = amdgpu_userq_wait_add_fence(wait_info, fences,
-						&num_fences, fence);
+						&num_fences, fence, true);
 		dma_fence_put(fence);
 		if (r)
 			goto free_fences;
 
 	}
 
+	/* Keep explicit dependencies separate from implicit reservation fences. */
+	num_explicit_fences = num_fences;
+
 	/* Lock all the GEM objects */
 	num_read_bo_handles = wait_info->num_bo_read_handles;
 	num_write_bo_handles = wait_info->num_bo_write_handles;
+	if (!num_read_bo_handles && !num_write_bo_handles)
+		goto wait_fences;
+
 	drm_exec_init(&exec, DRM_EXEC_INTERRUPTIBLE_WAIT | DRM_EXEC_IGNORE_DUPLICATES,
 		      num_read_bo_handles + num_write_bo_handles);
 
@@ -809,8 +925,11 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 
 		dma_resv_for_each_fence(&resv_cursor, gobj_read[i]->resv,
 					DMA_RESV_USAGE_READ, fence) {
+			if (amdgpu_userq_fence_is_same_client(fence, filp))
+				continue;
+
 			r = amdgpu_userq_wait_add_fence(wait_info, fences,
-							&num_fences, fence);
+							&num_fences, fence, false);
 			if (r)
 				goto error_unlock;
 		}
@@ -823,14 +942,37 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 
 		dma_resv_for_each_fence(&resv_cursor, gobj_write[i]->resv,
 					DMA_RESV_USAGE_WRITE, fence) {
+			if (amdgpu_userq_fence_is_same_client(fence, filp))
+				continue;
+
 			r = amdgpu_userq_wait_add_fence(wait_info, fences,
-							&num_fences, fence);
+							&num_fences, fence, false);
 			if (r)
 				goto error_unlock;
 		}
 	}
 
 	drm_exec_fini(&exec);
+
+wait_fences:
+	/* Preserve explicit errors before deduplication drops older fences. */
+	for (i = 0; i < num_fences; i++) {
+		if (i < num_explicit_fences) {
+			r = dma_fence_get_status(fences[i]);
+			if (r < 0)
+				goto free_fences;
+		}
+		if (!to_amdgpu_userq_fence(fences[i])) {
+			r = dma_fence_wait(fences[i], true);
+			if (r)
+				goto free_fences;
+			if (i < num_explicit_fences) {
+				r = dma_fence_get_status(fences[i]);
+				if (r < 0)
+					goto free_fences;
+			}
+		}
+	}
 
 	/*
 	 * Keep only the latest fences to reduce the number of values
@@ -850,17 +992,8 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 		u32 index;
 
 		userq_fence = to_amdgpu_userq_fence(fences[i]);
-		if (!userq_fence) {
-			/*
-			 * Just waiting on other driver fences should
-			 * be good for now
-			 */
-			r = dma_fence_wait(fences[i], true);
-			if (r)
-				goto put_waitq;
-
+		if (!userq_fence)
 			continue;
-		}
 
 		fence_drv = userq_fence->fence_drv;
 		/*
@@ -920,6 +1053,7 @@ int amdgpu_userq_wait_ioctl(struct drm_device *dev, void *data,
 	u32 *syncobj_handles, *timeline_handles;
 	u64 *timeline_points;
 	struct drm_amdgpu_userq_wait *wait_info = data;
+	struct amdgpu_fpriv *fpriv = filp->driver_priv;
 	struct drm_gem_object **gobj_write;
 	struct drm_gem_object **gobj_read;
 	void __user *ptr;
@@ -927,6 +1061,9 @@ int amdgpu_userq_wait_ioctl(struct drm_device *dev, void *data,
 
 	if (!amdgpu_userq_enabled(dev))
 		return -ENOTSUPP;
+	r = amdgpu_vm_batch_status(&fpriv->vm);
+	if (r)
+		return r;
 
 	if (wait_info->num_bo_write_handles > AMDGPU_USERQ_MAX_HANDLES ||
 	    wait_info->num_bo_read_handles > AMDGPU_USERQ_MAX_HANDLES)
@@ -987,6 +1124,9 @@ int amdgpu_userq_wait_ioctl(struct drm_device *dev, void *data,
 							gobj_write,
 							gobj_read);
 	}
+
+	if (!r)
+		r = amdgpu_vm_batch_status(&fpriv->vm);
 
 	while (num_write_bo_handles--)
 		drm_gem_object_put(gobj_write[num_write_bo_handles]);

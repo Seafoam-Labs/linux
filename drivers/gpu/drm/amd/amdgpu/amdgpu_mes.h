@@ -160,9 +160,9 @@ struct amdgpu_mes {
 
 	int				hung_queue_db_array_size;
 	int				hung_queue_hqd_info_offset;
-	struct amdgpu_bo		*hung_queue_db_array_gpu_obj[AMDGPU_MAX_MES_INST_PIPES];
-	uint64_t			hung_queue_db_array_gpu_addr[AMDGPU_MAX_MES_INST_PIPES];
-	void				*hung_queue_db_array_cpu_addr[AMDGPU_MAX_MES_INST_PIPES];
+	struct amdgpu_bo		*hung_queue_db_array_gpu_obj;
+	uint64_t			hung_queue_db_array_gpu_addr;
+	void				*hung_queue_db_array_cpu_addr;
 
 	/* cooperative dispatch */
 	bool                enable_coop_mode;
@@ -262,6 +262,8 @@ struct mes_add_queue_input {
 	uint64_t	gang_context_addr;
 	uint32_t	inprocess_gang_priority;
 	uint32_t	gang_global_priority_level;
+	/* Raw signed UserQ priority, rather than the legacy KFD enum. */
+	bool		raw_inprocess_priority;
 	uint32_t	doorbell_offset;
 	uint64_t	mqd_addr;
 	uint64_t	wptr_addr;
@@ -404,6 +406,7 @@ struct mes_misc_op_input {
 			uint32_t spi_gdbg_per_vmid_cntl;
 			uint32_t tcp_watch_cntl[4];
 			uint32_t trap_en;
+			uint32_t process_context_array_index;
 		} set_shader_debugger;
 
 		struct {
@@ -421,6 +424,15 @@ struct mes_misc_op_input {
 			} tdr_config;
 		} change_config;
 	};
+};
+
+struct mes_change_gang_priority_input {
+	u64 gang_context_addr;
+	u64 gang_quantum;
+	u32 gang_context_array_index;
+	u32 gang_global_priority_level;
+	s32 inprocess_gang_priority;
+	bool raw_inprocess_priority;
 };
 
 struct amdgpu_mes_funcs {
@@ -441,6 +453,9 @@ struct amdgpu_mes_funcs {
 
 	int (*resume_gang)(struct amdgpu_mes *mes,
 			   struct mes_resume_gang_input *input);
+
+	int (*change_gang_priority)(struct amdgpu_mes *mes,
+				    struct mes_change_gang_priority_input *input);
 
 	int (*misc_op)(struct amdgpu_mes *mes,
 		       struct mes_misc_op_input *input);
@@ -556,13 +571,15 @@ int amdgpu_mes_reg_write_reg_wait(struct amdgpu_device *adev,
 int amdgpu_mes_hdp_flush(struct amdgpu_device *adev);
 int amdgpu_mes_set_shader_debugger(struct amdgpu_device *adev,
 				uint64_t process_context_addr,
+				uint32_t process_context_array_index,
 				uint32_t spi_gdbg_per_vmid_cntl,
 				const uint32_t *tcp_watch_cntl,
 				uint32_t flags,
 				bool trap_en,
 				uint32_t xcc_id);
 int amdgpu_mes_flush_shader_debugger(struct amdgpu_device *adev,
-				uint64_t process_context_addr, uint32_t xcc_id);
+				uint64_t process_context_addr,
+				uint32_t process_context_array_index, uint32_t xcc_id);
 
 uint32_t amdgpu_mes_get_aggregated_doorbell_index(struct amdgpu_device *adev,
 						   enum amdgpu_mes_priority_level prio);

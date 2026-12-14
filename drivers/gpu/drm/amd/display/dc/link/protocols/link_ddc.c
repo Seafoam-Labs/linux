@@ -549,13 +549,13 @@ bool try_to_configure_aux_timeout(struct ddc_service *ddc,
 		return true;
 
 	if (ddc->link->force_to_use_aux) {
-		if (ddc->ctx->dc->res_pool->engines[ddc->link->aux_hw_inst]->funcs->configure_timeout) {
-			ddc->ctx->dc->res_pool->engines[ddc->link->aux_hw_inst]->funcs->configure_timeout(ddc, timeout);
+		if (ddc->ctx->dc->res_pool->engines[ddc->link->aux_hw_inst]->funcs.configure_timeout) {
+			ddc->ctx->dc->res_pool->engines[ddc->link->aux_hw_inst]->funcs.configure_timeout(ddc, timeout);
 			result = true;
 		}
 	} else {
-		if (ddc->ctx->dc->res_pool->engines[ddc_pin->pin_data->en]->funcs->configure_timeout) {
-			ddc->ctx->dc->res_pool->engines[ddc_pin->pin_data->en]->funcs->configure_timeout(ddc, timeout);
+		if (ddc->ctx->dc->res_pool->engines[ddc_pin->pin_data->en]->funcs.configure_timeout) {
+			ddc->ctx->dc->res_pool->engines[ddc_pin->pin_data->en]->funcs.configure_timeout(ddc, timeout);
 			result = true;
 		}
 
@@ -578,6 +578,9 @@ void write_scdc_data(struct ddc_service *ddc_service,
 	uint8_t sink_version = 0;
 	uint8_t write_buffer[2] = {0};
 	/*Lower than 340 Scramble bit from SCDC caps*/
+
+	if (!ddc_service->link->local_sink)
+		return;
 
 	if (ddc_service->link->local_sink &&
 		(ddc_service->link->local_sink->edid_caps.panel_patch.skip_scdc_overwrite ||
@@ -615,8 +618,12 @@ void read_scdc_data(struct ddc_service *ddc_service)
 	uint8_t offset = HDMI_SCDC_TMDS_CONFIG;
 	uint8_t tmds_config = 0;
 
+	if (!ddc_service->link->local_sink)
+		return;
+
 	if (ddc_service->link->local_sink &&
-		ddc_service->link->local_sink->edid_caps.panel_patch.skip_scdc_overwrite)
+			(ddc_service->link->local_sink->edid_caps.panel_patch.skip_scdc_overwrite ||
+			!ddc_service->link->local_sink->edid_caps.scdc_present))
 		return;
 
 	link_query_ddc_data(ddc_service, slave_address, &offset,

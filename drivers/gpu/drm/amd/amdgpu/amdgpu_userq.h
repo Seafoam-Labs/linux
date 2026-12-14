@@ -38,6 +38,7 @@ enum amdgpu_userq_state {
 	AMDGPU_USERQ_STATE_PREEMPTED,
 	AMDGPU_USERQ_STATE_HUNG,
 	AMDGPU_USERQ_STATE_INVALID_VA,
+	AMDGPU_USERQ_STATE_CANCELED,
 };
 
 struct amdgpu_mqd_prop;
@@ -51,6 +52,8 @@ struct amdgpu_userq_obj {
 struct amdgpu_usermode_queue {
 	int			queue_type;
 	enum amdgpu_userq_state state;
+	/* Serializes state changes and fence publication. */
+	struct mutex		state_mutex;
 	uint64_t		doorbell_handle;
 	uint64_t		doorbell_index;
 	u32			doorbell_offset;
@@ -62,6 +65,8 @@ struct amdgpu_usermode_queue {
 	struct amdgpu_userq_obj	db_obj;
 	struct amdgpu_userq_obj fw_obj;
 	struct amdgpu_userq_obj wptr_obj;
+	/* Byte offset of the producer word in the retained WPTR BO. */
+	u64 wptr_offset;
 
 	/**
 	 * @fence_drv_lock: Protecting @fence_drv_xa.
@@ -79,6 +84,8 @@ struct amdgpu_usermode_queue {
 	struct dma_fence	*last_fence;
 	u32			xcp_id;
 	int			priority;
+	int			relative_priority;
+	bool			relative_priority_set;
 	struct dentry		*debugfs_queue;
 
 	/**
@@ -87,6 +94,14 @@ struct amdgpu_usermode_queue {
 	 * Delayed work which runs when userq_fences time out.
 	 */
 	struct delayed_work	hang_detect_work;
+	/* Protects watchdog state and deadlines against IRQ handlers. */
+	spinlock_t		hang_detect_lock;
+	unsigned long		hang_detect_deadline;
+	u64			hang_detect_progress;
+	bool			hang_detect_armed;
+	bool			hang_detect_stopped;
+	bool			hang_detect_paused;
+	bool			hang_detect_reset_requested;
 	struct kref		refcount;
 
 	union {
@@ -154,6 +169,12 @@ struct amdgpu_usermode_queue *amdgpu_userq_get(struct amdgpu_userq_mgr *uq_mgr, 
 void amdgpu_userq_put(struct amdgpu_usermode_queue *queue);
 
 int amdgpu_userq_ioctl(struct drm_device *dev, void *data, struct drm_file *filp);
+int amdgpu_userq_create_relative(struct drm_device *dev,
+				 union drm_amdgpu_userq *args,
+				 struct drm_file *filp, int priority,
+				 struct amdgpu_usermode_queue **created_queue);
+void amdgpu_userq_create_rollback(struct drm_file *filp, u32 qid,
+				  struct amdgpu_usermode_queue *queue);
 
 int amdgpu_userq_mgr_init(struct amdgpu_userq_mgr *userq_mgr, struct drm_file *file_priv,
 			  struct amdgpu_device *adev);
@@ -165,10 +186,12 @@ void amdgpu_userq_mgr_fini(struct amdgpu_userq_mgr *userq_mgr);
 void amdgpu_userq_wait_for_signal(struct amdgpu_userq_mgr *uq_mgr);
 void amdgpu_userq_evict(struct amdgpu_userq_mgr *uq_mgr);
 
-void amdgpu_userq_ensure_ev_fence(struct amdgpu_userq_mgr *userq_mgr,
-				  struct amdgpu_eviction_fence_mgr *evf_mgr);
+int amdgpu_userq_ensure_ev_fence(struct amdgpu_userq_mgr *userq_mgr,
+				 struct amdgpu_eviction_fence_mgr *evf_mgr);
 
 u32 amdgpu_userq_get_supported_ip_mask(struct amdgpu_device *adev);
+bool amdgpu_userq_supports_relative_priority(struct amdgpu_device *adev,
+					     u32 ip_type);
 bool amdgpu_userq_enabled(struct drm_device *dev);
 
 int amdgpu_userq_suspend(struct amdgpu_device *adev);
@@ -182,6 +205,10 @@ void amdgpu_userq_reset_work(struct work_struct *work);
 void amdgpu_userq_pre_reset(struct amdgpu_device *adev);
 int amdgpu_userq_post_reset(struct amdgpu_device *adev, bool vram_lost);
 void amdgpu_userq_start_hang_detect_work(struct amdgpu_usermode_queue *queue);
+void amdgpu_userq_pause_hang_detect_work(struct amdgpu_usermode_queue *queue);
+void amdgpu_userq_resume_hang_detect_work(struct amdgpu_usermode_queue *queue);
+void amdgpu_userq_stop_hang_detect_work(struct amdgpu_usermode_queue *queue);
+void amdgpu_userq_request_reset(struct amdgpu_usermode_queue *queue);
 void amdgpu_userq_process_fence_irq(struct amdgpu_device *adev, u32 doorbell);
 
 /*
