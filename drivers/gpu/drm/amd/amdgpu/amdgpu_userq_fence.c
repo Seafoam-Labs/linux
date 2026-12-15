@@ -888,11 +888,8 @@ amdgpu_userq_wait_return_fence_info(struct drm_device *dev, struct drm_file *fil
 		u32 index;
 
 		userq_fence = to_amdgpu_userq_fence(fences[i]);
-		if (!userq_fence) {
-			/*
-			 * Just waiting on other driver fences should
-			 * be good for now
-			 */
+		/* The wait queue's VM maps only its own device's seq64 BO. */
+		if (!userq_fence || userq_fence->fence_drv->adev != userq_mgr->adev) {
 			r = dma_fence_wait(fences[i], true);
 			if (r)
 				goto put_waitq;
