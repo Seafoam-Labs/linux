@@ -389,6 +389,53 @@ static void check_mixed_dependencies(struct drm_file *file,
     }
 }
 
+static void check_cross_device(struct drm_file *file, struct amdgpu_userq_fence *local)
+{
+    struct amdgpu_device peer = {0};
+    struct amdgpu_userq_fence_driver *driver;
+    struct amdgpu_userq_fence remote = {
+        .base = {.ops = &amdgpu_userq_fence_ops, .seqno = 77, .context = 7, .refs = 1},
+    };
+
+    assert(!amdgpu_userq_fence_driver_alloc(&peer, 42, &driver));
+    remote.fence_drv = driver;
+    /* Different GPUs can use the same seq64 address. */
+    assert(driver->va == local->fence_drv->va);
+    for (unsigned write = 0; write < 2; write++) {
+        struct dma_resv resv = {.fences = {&remote.base, &local->base}, .count = 2};
+        struct drm_gem_object bo = {.resv = &resv}, *bos[] = {&bo};
+        struct drm_device drm = {0};
+        struct drm_amdgpu_userq_fence_info out[2] = {{0}};
+        struct drm_amdgpu_userq_wait wait = {
+            .waitq_id = 7, .num_bo_read_handles = !write, .num_bo_write_handles = write,
+            .num_fences = 2, .out_fences = (uintptr_t)out,
+        };
+
+        remote.base.waited = local->base.waited = 0;
+        assert(!amdgpu_userq_wait_return_fence_info(&drm, file, &wait, NULL, NULL,
+                                                    NULL, bos, bos));
+        assert(remote.base.waited == 1 && !local->base.waited);
+        assert(wait.num_fences == 1 && out[0].value == local->base.seqno);
+        assert(queue.fence_drv_xa.count == 1 && queue.fence_drv_xa.entries[0] == local->fence_drv);
+        assert(driver->refcount.refs == 1 && local->fence_drv->refcount.refs == 2);
+        local->fence_drv->refcount.refs--;
+        queue.fence_drv_xa.count = 0;
+        remote.base.signaled = false;
+        cases++;
+
+        remote.base.wait_error = -EINTR;
+        check_wait(file, &remote.base, 0, write, 8, 1, 0, 1, -EINTR);
+        remote.base.wait_error = 0;
+        remote.base.completion_error = -EIO;
+        check_wait(file, &remote.base, 0, write, 8, 1, 0, 1, 0);
+        for (unsigned transport = 1; transport <= 2; transport++)
+            check_wait(file, &remote.base, transport, write, 8, 2, 0, 1, -EIO);
+        remote.base.completion_error = remote.base.error = 0;
+    }
+    assert(driver->refcount.refs == 1 && remote.base.refs == 1);
+    free(driver);
+}
+
 int main(void)
 {
     struct amdgpu_device dev = {0};
@@ -485,6 +532,7 @@ int main(void)
         queue.fence_drv_xa.count = 0;
         cases++;
     }
+    check_cross_device(&file, &foreign);
     check_empty_bo_lists(&file);
     check_failed_dependencies(&file);
     check_mixed_dependencies(&file, other);
