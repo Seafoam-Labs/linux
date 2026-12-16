@@ -27,7 +27,8 @@ class PmKfdUpstreamTests(unittest.TestCase):
                 cwd=ROOT, text=True)
         else:
             source = (AMD / file).read_text()
-        match = re.search(r'^(?:static\s+)?(?:int|void|size_t)\s+' +
+        match = re.search(r'^(?:static\s+)?(?:(?:bool|int|void|size_t)\s+|'
+                          r'struct amdgpu_amdkfd_fence \*)' +
                           name + r'\([^;]*?\)\s*\n\{.*?^\}', source, re.M | re.S)
         self.assertIsNotNone(match, name)
         return match.group()
@@ -56,6 +57,12 @@ class PmKfdUpstreamTests(unittest.TestCase):
     def test_debug_exit_order(self):
         body = self.function('amdkfd/kfd_process.c', 'kfd_process_notifier_release_internal')
         self.run_program(DEBUG_HARNESS.replace('ACTUAL_EXIT', body))
+
+    def test_eviction_fence_mm(self):
+        body = '\n'.join(self.function('amdgpu/amdgpu_amdkfd_fence.c', name) for name in
+                         ('amdgpu_amdkfd_fence_create', 'amdkfd_fence_check_mm',
+                          'amdkfd_fence_enable_signaling', 'amdkfd_fence_release'))
+        self.run_program(EVICTION_HARNESS.replace('ACTUAL_FENCE', body))
 
     def test_irq_drain_completion(self):
         body = '\n'.join(self.function('amdgpu/amdgpu_ids.c', name) for name in
@@ -254,6 +261,8 @@ DEBUG_HARNESS = r"""
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
+struct mm_struct { unsigned drops; };
+static void mmdrop(struct mm_struct *mm) { mm->drops++; }
 struct work { bool pending; };
 struct mutex { bool held; };
 struct amdgpu_device { unsigned gfxoff; };
@@ -269,7 +278,7 @@ struct kfd_process {
     struct { bool ttmp_setup; } runtime_info;
     struct mutex mutex;
     struct kfd_process *debugger_process;
-    void *mm;
+    struct mm_struct *mm;
     bool table_removed, debug_disabled, retired;
     unsigned unrefs;
 };
@@ -312,15 +321,16 @@ int main(void)
         struct kfd_node node = { .adev = &adev, .restore = flags & 1 };
         struct kfd_process_device pdd = { .dev = &node };
         struct kfd_process p = {0}, target = {0};
+        struct mm_struct mm = {0}, target_mm = {0};
         p.pqm.owner = &p;
-        p.mm = &p;
+        p.mm = &mm;
         p.pdds[0] = &pdd;
         p.n_pdds = !!(flags & 2);
         p.runtime_info.ttmp_setup = flags & 4;
         p.signal_work.pending = flags & 8;
         p.context_id = !!(flags & 16);
         p.debugged_process_count = !!(flags & 32);
-        target.mm = &target;
+        target.mm = &target_mm;
         target.debugger_process = &p;
         visible = flags & 32 ? &target : NULL;
         puts = 0;
@@ -328,6 +338,7 @@ int main(void)
         assert(p.retired && p.pqm.destroyed && !p.mm && p.debug_disabled);
         assert(p.unrefs == !!(flags & 8));
         assert(puts == !(flags & 16));
+        assert(mm.drops == !!(flags & 16) && !target_mm.drops);
         assert(adev.gfxoff == (!(flags & 1) && !!(flags & 2) && !!(flags & 4)));
         assert(target.debug_disabled == !!(flags & 32));
         assert(!p.debugged_process_count && !target.mutex.held);
@@ -336,6 +347,60 @@ int main(void)
 }
 """
 
+
+
+EVICTION_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+typedef uint64_t u64;
+typedef uint16_t u16;
+struct mm_struct { unsigned refs; };
+struct dma_fence { bool signaled; };
+struct amdgpu_amdkfd_fence {
+    struct dma_fence base;
+    struct mm_struct *mm, *process_mm;
+    u16 context_id;
+};
+#define kzalloc_obj(obj) calloc(1, sizeof(obj))
+#define get_task_comm(...) ((void)0)
+#define spin_lock_init(...) ((void)0)
+#define dma_fence_init(...) ((void)0)
+#define dma_fence_is_signaled(f) ((f)->signaled)
+#define to_amdgpu_amdkfd_fence(f) ((struct amdgpu_amdkfd_fence *)(f))
+#define WARN_ON(cond) (cond)
+#define kfree_rcu(f, member) free(f)
+static void mmgrab(struct mm_struct *mm) { mm->refs++; }
+static void mmdrop(struct mm_struct *mm) { assert(mm->refs); mm->refs--; }
+static struct mm_struct *evicted;
+static int kgd2kfd_schedule_evict_and_restore_process(struct mm_struct *mm,
+                                                      u16 id, struct dma_fence *f)
+{
+    assert(id == 3);
+    evicted = mm;
+    return 0;
+}
+ACTUAL_FENCE
+int main(void)
+{
+    struct mm_struct original = {0}, replacement = {0};
+    for (int exec = 0; exec <= 1; exec++) {
+        struct mm_struct *owner = exec ? &replacement : &original;
+        struct amdgpu_amdkfd_fence *f = amdgpu_amdkfd_fence_create(1, owner, &original, 3);
+
+        assert(f && original.refs == 2 - exec && replacement.refs == exec);
+        assert(amdkfd_fence_check_mm(&f->base, owner));
+        assert(amdkfd_fence_check_mm(&f->base, &original) == !exec);
+        evicted = NULL;
+        assert(amdkfd_fence_enable_signaling(&f->base));
+        assert(evicted == &original);
+        amdkfd_fence_release(&f->base);
+        assert(!original.refs && !replacement.refs);
+    }
+    return 0;
+}
+"""
 
 
 DRAIN_HARNESS = r"""
