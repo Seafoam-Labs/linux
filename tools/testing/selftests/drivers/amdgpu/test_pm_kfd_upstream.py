@@ -477,7 +477,9 @@ ACCOUNT_COMMON = r"""
 #include <stddef.h>
 #include <sys/types.h>
 #define MiB (1024ULL * 1024)
-#define PAGE_SIZE 4096
+#define PAGE_SHIFT 12
+#define PAGE_SIZE (1UL << PAGE_SHIFT)
+#define min_t(t,a,b) ({ t x = (a), y = (b); x < y ? x : y; })
 #define VRAM_AVAILABLITY_ALIGN (2 * MiB)
 #define ALIGN_DOWN(v,a) ((v) & ~((a) - 1))
 #define min3(a,b,c) ((a) < (b) ? ((a) < (c) ? (a) : (c)) : ((b) < (c) ? (b) : (c)))
@@ -487,6 +489,8 @@ ACCOUNT_COMMON = r"""
 #define ESTIMATE_PT_SIZE(v) (v)
 static uint64_t amdgpu_amdkfd_total_mem_size;
 static bool no_system_mem_limit;
+static long available_pages;
+static long si_mem_available(void) { return available_pages; }
 struct amdgpu_ras { uint64_t reserved_pages_in_bytes; };
 struct amdgpu_device {
     bool apu_prefer_gtt;
@@ -525,7 +529,12 @@ int main(void)
     kfd_mem_limit.max_system_mem_limit = 32 * MiB;
     kfd_mem_limit.max_ttm_mem_limit = 64 * MiB;
     kfd_mem_limit.system_mem_used = 12 * MiB;
+    available_pages = 64 * MiB / PAGE_SIZE;
     assert(amdgpu_amdkfd_get_available_memory(&adev, 0) == 20 * MiB);
+    available_pages = 9 * MiB / PAGE_SIZE;
+    assert(amdgpu_amdkfd_get_available_memory(&adev, 0) == 9 * MiB);
+    available_pages = 0;
+    assert(amdgpu_amdkfd_get_available_memory(&adev, 0) == 0);
     no_system_mem_limit = true;
     assert(amdgpu_amdkfd_get_available_memory(&adev, 0) == 32 * MiB);
     assert(!kfd_mem_limit.mem_limit_lock);
