@@ -2839,7 +2839,7 @@ static ssize_t hdmi_automation_enable(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 	if (!wr_buf)
 		return -ENOSPC;
 
