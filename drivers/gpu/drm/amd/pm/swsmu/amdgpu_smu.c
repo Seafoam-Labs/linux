@@ -2515,9 +2515,10 @@ static int smu_adjust_power_state_dynamic(struct smu_context *smu,
 
 	if (smu_dpm_ctx->dpm_level != AMD_DPM_FORCED_LEVEL_MANUAL &&
 	    smu_dpm_ctx->dpm_level != AMD_DPM_FORCED_LEVEL_PERF_DETERMINISM)
-		smu_bump_power_profile_mode(smu, NULL, 0);
+		ret = smu_bump_power_profile_mode(smu, NULL, 0);
 
-	return ret;
+	/* Restoring a retained level also restores its workload profile. */
+	return force_performance_level ? ret : 0;
 }
 
 static int
