@@ -341,6 +341,12 @@ STATIC_IFN_KUNIT void dm_helpers_construct_old_payload(
 
 	*old_payload = *new_payload;
 
+	if (new_payload->vc_start_slot < 0) {
+		old_payload->time_slots = 0;
+		old_payload->pbn = 0;
+		return;
+	}
+
 	/* Set correct time_slots/PBN of old payload.
 	 * other fields (delete & dsc_enabled) in
 	 * struct drm_dp_mst_atomic_payload are don't care fields
@@ -903,12 +909,12 @@ EXPORT_IF_KUNIT(apply_synaptics_fifo_reset_wa);
 /* MST Dock */
 static const uint8_t SYNAPTICS_DEVICE_ID[] = "SYNA";
 
-STATIC_IFN_KUNIT uint8_t write_dsc_enable_synaptics_non_virtual_dpcd_mst(
+STATIC_IFN_KUNIT bool write_dsc_enable_synaptics_non_virtual_dpcd_mst(
 		struct drm_dp_aux *aux,
 		const struct dc_stream_state *stream,
 		bool enable)
 {
-	uint8_t ret = 0;
+	ssize_t ret = 0;
 
 	drm_dbg_dp(aux->drm_dev,
 		   "MST_DSC Configure DSC to non-virtual dpcd synaptics\n");
@@ -937,7 +943,7 @@ STATIC_IFN_KUNIT uint8_t write_dsc_enable_synaptics_non_virtual_dpcd_mst(
 		}
 	}
 
-	return ret;
+	return ret > 0;
 }
 EXPORT_IF_KUNIT(write_dsc_enable_synaptics_non_virtual_dpcd_mst);
 
@@ -956,7 +962,7 @@ bool dm_helpers_dp_write_dsc_enable(
 	struct drm_dp_mst_port *port;
 	uint8_t enable_dsc = enable ? DSC_DECODING : DSC_DISABLE;
 	uint8_t enable_passthrough = enable ? DSC_PASSTHROUGH : DSC_DISABLE;
-	uint8_t ret = 0;
+	ssize_t ret = 0;
 
 	if (stream->signal == SIGNAL_TYPE_DISPLAY_PORT_MST) {
 		if (!aconnector->dsc_aux)
@@ -976,14 +982,14 @@ bool dm_helpers_dp_write_dsc_enable(
 							DP_DSC_ENABLE,
 							&enable_passthrough, 1);
 				drm_dbg_dp(dev,
-					   "MST_DSC Sent DSC pass-through enable to virtual dpcd port, ret = %u\n",
+					   "MST_DSC Sent DSC pass-through enable to virtual dpcd port, ret = %zd\n",
 					   ret);
 			}
 
 			ret = drm_dp_dpcd_write(aconnector->dsc_aux,
 						DP_DSC_ENABLE, &enable_dsc, 1);
 			drm_dbg_dp(dev,
-				   "MST_DSC Sent DSC decoding enable to %s port, ret = %u\n",
+				   "MST_DSC Sent DSC decoding enable to %s port, ret = %zd\n",
 				   (port->passthrough_aux) ? "remote RX" :
 				   "virtual dpcd",
 				   ret);
@@ -991,7 +997,7 @@ bool dm_helpers_dp_write_dsc_enable(
 			ret = drm_dp_dpcd_write(aconnector->dsc_aux,
 						DP_DSC_ENABLE, &enable_dsc, 1);
 			drm_dbg_dp(dev,
-				   "MST_DSC Sent DSC decoding disable to %s port, ret = %u\n",
+				   "MST_DSC Sent DSC decoding disable to %s port, ret = %zd\n",
 				   (port->passthrough_aux) ? "remote RX" :
 				   "virtual dpcd",
 				   ret);
@@ -1001,7 +1007,7 @@ bool dm_helpers_dp_write_dsc_enable(
 							DP_DSC_ENABLE,
 							&enable_passthrough, 1);
 				drm_dbg_dp(dev,
-					   "MST_DSC Sent DSC pass-through disable to virtual dpcd port, ret = %u\n",
+					   "MST_DSC Sent DSC pass-through disable to virtual dpcd port, ret = %zd\n",
 					   ret);
 			}
 		}
@@ -1014,14 +1020,19 @@ bool dm_helpers_dp_write_dsc_enable(
 				   "SST_DSC Send DSC %s to SST RX\n",
 				   enable_dsc ? "enable" : "disable");
 		} else if (stream->sink->link->dpcd_caps.dongle_type == DISPLAY_DONGLE_DP_HDMI_CONVERTER) {
+			if (enable && stream->timing.dsc_cfg.is_frl)
+				enable_dsc = DSC_PASSTHROUGH;
+
 			ret = dm_helpers_dp_write_dpcd(ctx, stream->link, DP_DSC_ENABLE, &enable_dsc, 1);
 			drm_dbg_dp(dev,
-				   "SST_DSC Send DSC %s to DP-HDMI PCON\n",
-				   enable_dsc ? "enable" : "disable");
+				   "SST_DSC Send DSC %s to %s\n",
+				   enable_dsc ? "enable" : "disable",
+				   stream->timing.dsc_cfg.is_frl ? "HDMI FRL RX" :
+				   "DP-HDMI PCON");
 		}
 	}
 
-	return ret;
+	return ret > 0;
 }
 EXPORT_IF_KUNIT(dm_helpers_dp_write_dsc_enable);
 
@@ -1346,6 +1357,7 @@ enum dc_edid_status dm_helpers_read_local_edid(
 	if (link->aux_mode) {
 		union test_request test_request = {0};
 		union test_response test_response = {0};
+		uint32_t edid_len = sink->dc_edid.length;
 
 		dm_helpers_dp_read_dpcd(ctx,
 					link,
@@ -1353,7 +1365,7 @@ enum dc_edid_status dm_helpers_read_local_edid(
 					&test_request.raw,
 					sizeof(union test_request));
 
-		if (!test_request.bits.EDID_READ)
+		if (!test_request.bits.EDID_READ || !edid_len)
 			return edid_status;
 
 		test_response.bits.EDID_CHECKSUM_WRITE = 1;
@@ -1361,7 +1373,7 @@ enum dc_edid_status dm_helpers_read_local_edid(
 		dm_helpers_dp_write_dpcd(ctx,
 					link,
 					DP_TEST_EDID_CHECKSUM,
-					&sink->dc_edid.raw_edid[sink->dc_edid.length-1],
+					&sink->dc_edid.raw_edid[edid_len - 1],
 					1);
 
 		dm_helpers_dp_write_dpcd(ctx,
@@ -1690,6 +1702,7 @@ STATIC_IFN_KUNIT const uint32_t dm_freesync_pcon_whitelist[] = {
 	DP_BRANCH_DEVICE_ID_90CC24,
 	DP_BRANCH_DEVICE_ID_001CF8,
 	DP_BRANCH_DEVICE_ID_001FF2,
+	DP_BRANCH_DEVICE_ID_2B02F0,
 };
 EXPORT_IF_KUNIT(dm_freesync_pcon_whitelist);
 

@@ -98,9 +98,9 @@ static int parse_write_buffer_into_params(char *wr_buf, uint32_t wr_buf_size,
 	}
 
 	/* check number of parameters. isspace could not differ space and\n */
-	while ((*wr_buf_ptr != 0xa) && (wr_buf_count < wr_buf_size)) {
+	while ((wr_buf_count < wr_buf_size) && (*wr_buf_ptr != 0xa)) {
 		/* skip space*/
-		while (isspace(*wr_buf_ptr) && (wr_buf_count < wr_buf_size)) {
+		while ((wr_buf_count < wr_buf_size) && isspace(*wr_buf_ptr)) {
 			wr_buf_ptr++;
 			wr_buf_count++;
 			}
@@ -109,7 +109,7 @@ static int parse_write_buffer_into_params(char *wr_buf, uint32_t wr_buf_size,
 			break;
 
 		/* skip non-space*/
-		while ((!isspace(*wr_buf_ptr)) && (wr_buf_count < wr_buf_size)) {
+		while ((wr_buf_count < wr_buf_size) && (!isspace(*wr_buf_ptr))) {
 			wr_buf_ptr++;
 			wr_buf_count++;
 		}
@@ -126,7 +126,7 @@ static int parse_write_buffer_into_params(char *wr_buf, uint32_t wr_buf_size,
 	wr_buf_ptr = wr_buf; /* reset buf pointer */
 	wr_buf_count = 0; /* number of char already checked */
 
-	while (isspace(*wr_buf_ptr) && (wr_buf_count < wr_buf_size)) {
+	while ((wr_buf_count < wr_buf_size) && isspace(*wr_buf_ptr)) {
 		wr_buf_ptr++;
 		wr_buf_count++;
 	}
@@ -195,8 +195,7 @@ static ssize_t dp_link_settings_read(struct file *f, char __user *buf,
 	char *rd_buf = NULL;
 	char *rd_buf_ptr = NULL;
 	const uint32_t rd_buf_size = 100;
-	uint32_t result = 0;
-	int r;
+	ssize_t ret;
 
 	if (*pos & 3 || size & 3)
 		return -EINVAL;
@@ -231,24 +230,9 @@ static ssize_t dp_link_settings_read(struct file *f, char __user *buf,
 			link->preferred_link_setting.link_rate,
 			link->preferred_link_setting.link_spread);
 
-	while (size) {
-		if (*pos >= rd_buf_size)
-			break;
-
-		r = put_user(*(rd_buf + result), buf);
-		if (r) {
-			kfree(rd_buf);
-			return r; /* r = -EFAULT */
-		}
-
-		buf += 1;
-		size -= 1;
-		*pos += 1;
-		result += 1;
-	}
-
+	ret = simple_read_from_buffer(buf, size, pos, rd_buf, rd_buf_size);
 	kfree(rd_buf);
-	return result;
+	return ret;
 }
 
 static ssize_t dp_link_settings_write(struct file *f, const char __user *buf,
@@ -270,7 +254,7 @@ static ssize_t dp_link_settings_write(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 	if (!wr_buf)
 		return -ENOSPC;
 
@@ -407,7 +391,7 @@ static ssize_t dp_mst_link_setting(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 	if (!wr_buf)
 		return -ENOSPC;
 
@@ -536,8 +520,7 @@ static ssize_t dp_phy_settings_read(struct file *f, char __user *buf,
 	struct dc_link *link = connector->dc_link;
 	char *rd_buf = NULL;
 	const uint32_t rd_buf_size = 20;
-	uint32_t result = 0;
-	int r;
+	ssize_t ret;
 
 	if (*pos & 3 || size & 3)
 		return -EINVAL;
@@ -551,24 +534,9 @@ static ssize_t dp_phy_settings_read(struct file *f, char __user *buf,
 			link->cur_lane_setting[0].PRE_EMPHASIS,
 			link->cur_lane_setting[0].POST_CURSOR2);
 
-	while (size) {
-		if (*pos >= rd_buf_size)
-			break;
-
-		r = put_user((*(rd_buf + result)), buf);
-		if (r) {
-			kfree(rd_buf);
-			return r; /* r = -EFAULT */
-		}
-
-		buf += 1;
-		size -= 1;
-		*pos += 1;
-		result += 1;
-	}
-
+	ret = simple_read_from_buffer(buf, size, pos, rd_buf, rd_buf_size);
 	kfree(rd_buf);
-	return result;
+	return ret;
 }
 
 static int dp_lttpr_status_show(struct seq_file *m, void *unused)
@@ -625,7 +593,7 @@ static ssize_t dp_phy_settings_write(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 	if (!wr_buf)
 		return -ENOSPC;
 
@@ -778,7 +746,7 @@ static ssize_t dp_phy_test_pattern_debugfs_write(struct file *f, const char __us
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 	if (!wr_buf)
 		return -ENOSPC;
 
@@ -921,8 +889,13 @@ static int dmub_tracebuffer_show(struct seq_file *m, void *data)
 	if (adev->dm.dmub_srv)
 		fw_meta_info = &adev->dm.dmub_srv->meta_info;
 
-	tbuf_size = fw_meta_info ? fw_meta_info->trace_buffer_size :
-				   DMUB_TRACE_BUFFER_SIZE;
+	tbuf_size = fb_info->fb[DMUB_WINDOW_5_TRACEBUFF].size;
+	if (fw_meta_info && fw_meta_info->trace_buffer_size)
+		tbuf_size = min(tbuf_size, fw_meta_info->trace_buffer_size);
+	if (tbuf_size < sizeof(struct dmub_debugfs_trace_header) +
+			sizeof(struct dmub_debugfs_trace_entry))
+		return 0;
+
 	max_entries = (tbuf_size - sizeof(struct dmub_debugfs_trace_header)) /
 		      sizeof(struct dmub_debugfs_trace_entry);
 
@@ -1209,7 +1182,7 @@ static ssize_t dp_dsc_passthrough_set(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 
 	if (!wr_buf) {
 		DRM_DEBUG_DRIVER("no memory to allocate write buffer\n");
@@ -1459,7 +1432,7 @@ static ssize_t trigger_hotplug(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 
 	if (!wr_buf) {
 		DRM_DEBUG_DRIVER("no memory to allocate write buffer\n");
@@ -1567,8 +1540,8 @@ static ssize_t dp_dsc_clock_en_read(struct file *f, char __user *buf,
 	struct dcn_dsc_state dsc_state = {0};
 	const uint32_t rd_buf_size = 10;
 	struct pipe_ctx *pipe_ctx;
-	ssize_t result = 0;
-	int i, r, str_len = 10;
+	ssize_t ret;
+	int i, str_len = 10;
 
 	rd_buf = kcalloc(rd_buf_size, sizeof(char), GFP_KERNEL);
 
@@ -1592,24 +1565,9 @@ static ssize_t dp_dsc_clock_en_read(struct file *f, char __user *buf,
 		"%d\n",
 		dsc_state.dsc_clock_en);
 
-	while (size) {
-		if (*pos >= rd_buf_size)
-			break;
-
-		r = put_user(*(rd_buf + result), buf);
-		if (r) {
-			kfree(rd_buf);
-			return r; /* r = -EFAULT */
-		}
-
-		buf += 1;
-		size -= 1;
-		*pos += 1;
-		result += 1;
-	}
-
+	ret = simple_read_from_buffer(buf, size, pos, rd_buf, rd_buf_size);
 	kfree(rd_buf);
-	return result;
+	return ret;
 }
 
 /* function: write force DSC on the connector
@@ -1656,7 +1614,7 @@ static ssize_t dp_dsc_clock_en_write(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 
 	if (!wr_buf) {
 		DRM_DEBUG_DRIVER("no memory to allocate write buffer\n");
@@ -1753,8 +1711,8 @@ static ssize_t dp_dsc_slice_width_read(struct file *f, char __user *buf,
 	struct dcn_dsc_state dsc_state = {0};
 	const uint32_t rd_buf_size = 100;
 	struct pipe_ctx *pipe_ctx;
-	ssize_t result = 0;
-	int i, r, str_len = 30;
+	ssize_t ret;
+	int i, str_len = 30;
 
 	rd_buf = kcalloc(rd_buf_size, sizeof(char), GFP_KERNEL);
 
@@ -1778,24 +1736,9 @@ static ssize_t dp_dsc_slice_width_read(struct file *f, char __user *buf,
 		"%d\n",
 		dsc_state.dsc_slice_width);
 
-	while (size) {
-		if (*pos >= rd_buf_size)
-			break;
-
-		r = put_user(*(rd_buf + result), buf);
-		if (r) {
-			kfree(rd_buf);
-			return r; /* r = -EFAULT */
-		}
-
-		buf += 1;
-		size -= 1;
-		*pos += 1;
-		result += 1;
-	}
-
+	ret = simple_read_from_buffer(buf, size, pos, rd_buf, rd_buf_size);
 	kfree(rd_buf);
-	return result;
+	return ret;
 }
 
 /* function: write DSC slice width parameter
@@ -1840,7 +1783,7 @@ static ssize_t dp_dsc_slice_width_write(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 
 	if (!wr_buf) {
 		DRM_DEBUG_DRIVER("no memory to allocate write buffer\n");
@@ -1937,8 +1880,8 @@ static ssize_t dp_dsc_slice_height_read(struct file *f, char __user *buf,
 	struct dcn_dsc_state dsc_state = {0};
 	const uint32_t rd_buf_size = 100;
 	struct pipe_ctx *pipe_ctx;
-	ssize_t result = 0;
-	int i, r, str_len = 30;
+	ssize_t ret;
+	int i, str_len = 30;
 
 	rd_buf = kcalloc(rd_buf_size, sizeof(char), GFP_KERNEL);
 
@@ -1962,24 +1905,9 @@ static ssize_t dp_dsc_slice_height_read(struct file *f, char __user *buf,
 		"%d\n",
 		dsc_state.dsc_slice_height);
 
-	while (size) {
-		if (*pos >= rd_buf_size)
-			break;
-
-		r = put_user(*(rd_buf + result), buf);
-		if (r) {
-			kfree(rd_buf);
-			return r; /* r = -EFAULT */
-		}
-
-		buf += 1;
-		size -= 1;
-		*pos += 1;
-		result += 1;
-	}
-
+	ret = simple_read_from_buffer(buf, size, pos, rd_buf, rd_buf_size);
 	kfree(rd_buf);
-	return result;
+	return ret;
 }
 
 /* function: write DSC slice height parameter
@@ -2024,7 +1952,7 @@ static ssize_t dp_dsc_slice_height_write(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 
 	if (!wr_buf) {
 		DRM_DEBUG_DRIVER("no memory to allocate write buffer\n");
@@ -2117,8 +2045,8 @@ static ssize_t dp_dsc_bits_per_pixel_read(struct file *f, char __user *buf,
 	struct dcn_dsc_state dsc_state = {0};
 	const uint32_t rd_buf_size = 100;
 	struct pipe_ctx *pipe_ctx;
-	ssize_t result = 0;
-	int i, r, str_len = 30;
+	ssize_t ret;
+	int i, str_len = 30;
 
 	rd_buf = kcalloc(rd_buf_size, sizeof(char), GFP_KERNEL);
 
@@ -2142,24 +2070,9 @@ static ssize_t dp_dsc_bits_per_pixel_read(struct file *f, char __user *buf,
 		"%d\n",
 		dsc_state.dsc_bits_per_pixel);
 
-	while (size) {
-		if (*pos >= rd_buf_size)
-			break;
-
-		r = put_user(*(rd_buf + result), buf);
-		if (r) {
-			kfree(rd_buf);
-			return r; /* r = -EFAULT */
-		}
-
-		buf += 1;
-		size -= 1;
-		*pos += 1;
-		result += 1;
-	}
-
+	ret = simple_read_from_buffer(buf, size, pos, rd_buf, rd_buf_size);
 	kfree(rd_buf);
-	return result;
+	return ret;
 }
 
 /* function: write DSC target rate in bits per pixel
@@ -2201,7 +2114,7 @@ static ssize_t dp_dsc_bits_per_pixel_write(struct file *f, const char __user *bu
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 
 	if (!wr_buf) {
 		DRM_DEBUG_DRIVER("no memory to allocate write buffer\n");
@@ -2292,8 +2205,8 @@ static ssize_t dp_dsc_pic_width_read(struct file *f, char __user *buf,
 	struct dcn_dsc_state dsc_state = {0};
 	const uint32_t rd_buf_size = 100;
 	struct pipe_ctx *pipe_ctx;
-	ssize_t result = 0;
-	int i, r, str_len = 30;
+	ssize_t ret;
+	int i, str_len = 30;
 
 	rd_buf = kcalloc(rd_buf_size, sizeof(char), GFP_KERNEL);
 
@@ -2317,24 +2230,9 @@ static ssize_t dp_dsc_pic_width_read(struct file *f, char __user *buf,
 		"%d\n",
 		dsc_state.dsc_pic_width);
 
-	while (size) {
-		if (*pos >= rd_buf_size)
-			break;
-
-		r = put_user(*(rd_buf + result), buf);
-		if (r) {
-			kfree(rd_buf);
-			return r; /* r = -EFAULT */
-		}
-
-		buf += 1;
-		size -= 1;
-		*pos += 1;
-		result += 1;
-	}
-
+	ret = simple_read_from_buffer(buf, size, pos, rd_buf, rd_buf_size);
 	kfree(rd_buf);
-	return result;
+	return ret;
 }
 
 static ssize_t dp_dsc_pic_height_read(struct file *f, char __user *buf,
@@ -2346,8 +2244,8 @@ static ssize_t dp_dsc_pic_height_read(struct file *f, char __user *buf,
 	struct dcn_dsc_state dsc_state = {0};
 	const uint32_t rd_buf_size = 100;
 	struct pipe_ctx *pipe_ctx;
-	ssize_t result = 0;
-	int i, r, str_len = 30;
+	ssize_t ret;
+	int i, str_len = 30;
 
 	rd_buf = kcalloc(rd_buf_size, sizeof(char), GFP_KERNEL);
 
@@ -2371,24 +2269,9 @@ static ssize_t dp_dsc_pic_height_read(struct file *f, char __user *buf,
 		"%d\n",
 		dsc_state.dsc_pic_height);
 
-	while (size) {
-		if (*pos >= rd_buf_size)
-			break;
-
-		r = put_user(*(rd_buf + result), buf);
-		if (r) {
-			kfree(rd_buf);
-			return r; /* r = -EFAULT */
-		}
-
-		buf += 1;
-		size -= 1;
-		*pos += 1;
-		result += 1;
-	}
-
+	ret = simple_read_from_buffer(buf, size, pos, rd_buf, rd_buf_size);
 	kfree(rd_buf);
-	return result;
+	return ret;
 }
 
 /* function: read DSC chunk size parameter on the connector
@@ -2415,8 +2298,8 @@ static ssize_t dp_dsc_chunk_size_read(struct file *f, char __user *buf,
 	struct dcn_dsc_state dsc_state = {0};
 	const uint32_t rd_buf_size = 100;
 	struct pipe_ctx *pipe_ctx;
-	ssize_t result = 0;
-	int i, r, str_len = 30;
+	ssize_t ret;
+	int i, str_len = 30;
 
 	rd_buf = kcalloc(rd_buf_size, sizeof(char), GFP_KERNEL);
 
@@ -2440,24 +2323,9 @@ static ssize_t dp_dsc_chunk_size_read(struct file *f, char __user *buf,
 		"%d\n",
 		dsc_state.dsc_chunk_size);
 
-	while (size) {
-		if (*pos >= rd_buf_size)
-			break;
-
-		r = put_user(*(rd_buf + result), buf);
-		if (r) {
-			kfree(rd_buf);
-			return r; /* r = -EFAULT */
-		}
-
-		buf += 1;
-		size -= 1;
-		*pos += 1;
-		result += 1;
-	}
-
+	ret = simple_read_from_buffer(buf, size, pos, rd_buf, rd_buf_size);
 	kfree(rd_buf);
-	return result;
+	return ret;
 }
 
 /* function: read DSC slice bpg offset on the connector
@@ -2484,8 +2352,8 @@ static ssize_t dp_dsc_slice_bpg_offset_read(struct file *f, char __user *buf,
 	struct dcn_dsc_state dsc_state = {0};
 	const uint32_t rd_buf_size = 100;
 	struct pipe_ctx *pipe_ctx;
-	ssize_t result = 0;
-	int i, r, str_len = 30;
+	ssize_t ret;
+	int i, str_len = 30;
 
 	rd_buf = kcalloc(rd_buf_size, sizeof(char), GFP_KERNEL);
 
@@ -2509,24 +2377,9 @@ static ssize_t dp_dsc_slice_bpg_offset_read(struct file *f, char __user *buf,
 		"%d\n",
 		dsc_state.dsc_slice_bpg_offset);
 
-	while (size) {
-		if (*pos >= rd_buf_size)
-			break;
-
-		r = put_user(*(rd_buf + result), buf);
-		if (r) {
-			kfree(rd_buf);
-			return r; /* r = -EFAULT */
-		}
-
-		buf += 1;
-		size -= 1;
-		*pos += 1;
-		result += 1;
-	}
-
+	ret = simple_read_from_buffer(buf, size, pos, rd_buf, rd_buf_size);
 	kfree(rd_buf);
-	return result;
+	return ret;
 }
 
 
@@ -2549,7 +2402,6 @@ static ssize_t dp_max_bpc_read(struct file *f, char __user *buf,
 	char *rd_buf = NULL;
 	char *rd_buf_ptr = NULL;
 	const uint32_t rd_buf_size = 10;
-	int r;
 
 	rd_buf = kcalloc(rd_buf_size, sizeof(char), GFP_KERNEL);
 
@@ -2569,20 +2421,7 @@ static ssize_t dp_max_bpc_read(struct file *f, char __user *buf,
 		"%u\n",
 		state->base.max_requested_bpc);
 
-	while (size) {
-		if (*pos >= rd_buf_size)
-			break;
-
-		r = put_user(*(rd_buf + result), buf);
-		if (r) {
-			result = r; /* r = -EFAULT */
-			goto unlock;
-		}
-		buf += 1;
-		size -= 1;
-		*pos += 1;
-		result += 1;
-	}
+	result = simple_read_from_buffer(buf, size, pos, rd_buf, rd_buf_size);
 unlock:
 	drm_modeset_unlock(&dev->mode_config.connection_mutex);
 	mutex_unlock(&dev->mode_config.mutex);
@@ -2629,7 +2468,7 @@ static ssize_t dp_max_bpc_write(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 
 	if (!wr_buf) {
 		DRM_DEBUG_DRIVER("no memory to allocate write buffer\n");
@@ -3000,7 +2839,7 @@ static ssize_t hdmi_automation_enable(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 	if (!wr_buf)
 		return -ENOSPC;
 
@@ -3539,14 +3378,20 @@ static int disallow_edp_enter_replay_set(void *data, u64 val)
 static int dmub_trace_mask_set(void *data, u64 val)
 {
 	struct amdgpu_device *adev = data;
-	struct dmub_srv *srv = adev->dm.dc->ctx->dmub_srv->dmub;
+	struct dc_dmub_srv *dc_dmub_srv;
+	struct dmub_srv *srv;
 	enum dmub_gpint_command cmd;
 	u64 mask = 0xffff;
 	u8 shift = 0;
 	u32 res;
 	int i;
 
-	if (!srv->fw_version)
+	if (!adev->dm.dc || !adev->dm.dc->ctx || !adev->dm.dc->ctx->dmub_srv)
+		return -EINVAL;
+
+	dc_dmub_srv = adev->dm.dc->ctx->dmub_srv;
+	srv = dc_dmub_srv->dmub;
+	if (!srv || !srv->fw_version)
 		return -EINVAL;
 
 	for (i = 0;  i < 4; i++) {
@@ -3583,13 +3428,19 @@ static int dmub_trace_mask_show(void *data, u64 *val)
 {
 	enum dmub_gpint_command cmd = DMUB_GPINT__GET_TRACE_BUFFER_MASK_WORD0;
 	struct amdgpu_device *adev = data;
-	struct dmub_srv *srv = adev->dm.dc->ctx->dmub_srv->dmub;
+	struct dc_dmub_srv *dc_dmub_srv;
+	struct dmub_srv *srv;
 	u8 shift = 0;
 	u64 raw = 0;
 	u64 res = 0;
 	int i = 0;
 
-	if (!srv->fw_version)
+	if (!adev->dm.dc || !adev->dm.dc->ctx || !adev->dm.dc->ctx->dmub_srv)
+		return -EINVAL;
+
+	dc_dmub_srv = adev->dm.dc->ctx->dmub_srv;
+	srv = dc_dmub_srv->dmub;
+	if (!srv || !srv->fw_version)
 		return -EINVAL;
 
 	while (i < 4) {
@@ -3742,7 +3593,8 @@ static ssize_t edp_ilr_write(struct file *f, const char __user *buf,
 	/* 0: lane_count; 1: link_rate */
 	int max_param_num = 2;
 	uint8_t param_nums = 0;
-	long param[2];
+	long param[2] = {0};
+	long rate_idx;
 	bool valid_input = true;
 	uint8_t supported_link_rates[16] = {0};
 	uint32_t entry = 0;
@@ -3752,7 +3604,7 @@ static ssize_t edp_ilr_write(struct file *f, const char __user *buf,
 	if (size == 0)
 		return -EINVAL;
 
-	wr_buf = kcalloc(wr_buf_size, sizeof(char), GFP_KERNEL);
+	wr_buf = kcalloc(wr_buf_size + 1, sizeof(char), GFP_KERNEL);
 	if (!wr_buf)
 		return -ENOMEM;
 
@@ -3779,10 +3631,9 @@ static ssize_t edp_ilr_write(struct file *f, const char __user *buf,
 		break;
 	}
 
-	if (param[1] >= link->dpcd_caps.edp_supported_link_rates_count)
-		valid_input = false;
-
-	if (!valid_input) {
+	rate_idx = param[1];
+	if (!valid_input || param_nums < 2 || rate_idx < 0 ||
+	    rate_idx >= link->dpcd_caps.edp_supported_link_rates_count) {
 		kfree(wr_buf);
 		DRM_DEBUG_DRIVER("Invalid Input value. No HW will be programmed\n");
 		prefer_link_settings.use_link_rate_set = false;
@@ -3802,7 +3653,7 @@ static ssize_t edp_ilr_write(struct file *f, const char __user *buf,
 		return size;
 	}
 
-	entry = param[1] * 2;
+	entry = rate_idx * 2;
 	link_rate_in_khz = (supported_link_rates[entry + 1] * 0x100 +
 						supported_link_rates[entry]) * 200;
 
@@ -3812,7 +3663,7 @@ static ssize_t edp_ilr_write(struct file *f, const char __user *buf,
 	prefer_link_settings.link_spread = link->cur_link_settings.link_spread;
 	prefer_link_settings.lane_count = param[0];
 	prefer_link_settings.use_link_rate_set = true;
-	prefer_link_settings.link_rate_set = param[1];
+	prefer_link_settings.link_rate_set = rate_idx;
 	prefer_link_settings.link_rate = link_rate_in_khz / MULTIPLIER_TO_LR;
 
 	mutex_lock(&adev->dm.dc_lock);
@@ -4266,8 +4117,12 @@ static int trigger_hpd_mst_set(void *data, u64 val)
 	if (val == 1) {
 		drm_connector_list_iter_begin(dev, &iter);
 		drm_for_each_connector_iter(connector, &iter) {
+			if (connector->connector_type == DRM_MODE_CONNECTOR_WRITEBACK)
+				continue;
+
 			aconnector = to_amdgpu_dm_connector(connector);
-			if (aconnector->dc_link->type == dc_connection_mst_branch &&
+			if (aconnector->dc_link &&
+			    aconnector->dc_link->type == dc_connection_mst_branch &&
 			    aconnector->mst_mgr.aux) {
 				mutex_lock(&adev->dm.dc_lock);
 				ret = dc_link_detect(aconnector->dc_link, DETECT_REASON_HPD);
@@ -4281,9 +4136,13 @@ static int trigger_hpd_mst_set(void *data, u64 val)
 					DRM_ERROR("DM_MST: Failed to set the device into MST mode!");
 			}
 		}
+		drm_connector_list_iter_end(&iter);
 	} else if (val == 0) {
 		drm_connector_list_iter_begin(dev, &iter);
 		drm_for_each_connector_iter(connector, &iter) {
+			if (connector->connector_type == DRM_MODE_CONNECTOR_WRITEBACK)
+				continue;
+
 			aconnector = to_amdgpu_dm_connector(connector);
 			if (!aconnector->dc_link)
 				continue;
@@ -4298,6 +4157,7 @@ static int trigger_hpd_mst_set(void *data, u64 val)
 			memset(link->mst_stream_alloc_table.stream_allocations, 0,
 					sizeof(link->mst_stream_alloc_table.stream_allocations));
 		}
+		drm_connector_list_iter_end(&iter);
 	} else {
 		return 0;
 	}
@@ -4564,8 +4424,8 @@ static ssize_t dcc_en_bits_read(
 	}
 
 	for (i = 0; i < num_pipes; i++)
-		offset += snprintf(rd_buf + offset, rd_buf_size - offset,
-				   "%d  ", dcc_en_bits[i]);
+		offset += scnprintf(rd_buf + offset, rd_buf_size - offset,
+				    "%d  ", dcc_en_bits[i]);
 	rd_buf[strlen(rd_buf)] = '\n';
 
 	kfree(dcc_en_bits);

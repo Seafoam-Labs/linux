@@ -48,6 +48,7 @@ struct amdgpu_userq_fence_driver {
 	u64 gpu_addr;
 	u64 *cpu_addr;
 	u64 context;
+	u64 client_id;
 	/*
 	 * This lock is necesaary to synchronize the access
 	 * to the fences list by the fence driver.
@@ -58,12 +59,16 @@ struct amdgpu_userq_fence_driver {
 	char timeline_name[TASK_COMM_LEN];
 };
 
+bool amdgpu_userq_fence_is_same_device(struct amdgpu_device *adev,
+				       struct dma_fence *f);
 void amdgpu_userq_fence_driver_get(struct amdgpu_userq_fence_driver *fence_drv);
 void amdgpu_userq_fence_driver_put(struct amdgpu_userq_fence_driver *fence_drv);
-int amdgpu_userq_fence_driver_alloc(struct amdgpu_device *adev,
+int amdgpu_userq_fence_driver_alloc(struct amdgpu_device *adev, u64 client_id,
 				    struct amdgpu_userq_fence_driver **fence_drv_req);
 void amdgpu_userq_fence_driver_free(struct amdgpu_usermode_queue *userq);
 int amdgpu_userq_fence_driver_process(struct amdgpu_userq_fence_driver *fence_drv);
+bool amdgpu_userq_fence_has_pending(struct amdgpu_usermode_queue *queue,
+				    u64 *progress);
 void amdgpu_userq_fence_driver_force_completion(struct amdgpu_usermode_queue *userq);
 void amdgpu_userq_fence_driver_destroy(struct kref *ref);
 int amdgpu_userq_signal_ioctl(struct drm_device *dev, void *data,

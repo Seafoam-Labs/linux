@@ -41,6 +41,22 @@
 #define HPD_DETECTION_PERIOD_uS 2000000
 #define HPD_DETECTION_TIME_uS 100000
 
+void amdgpu_dm_crtc_complete_flip(struct amdgpu_crtc *acrtc)
+{
+	struct drm_crtc *crtc = &acrtc->base;
+
+	lockdep_assert_held(&crtc->dev->event_lock);
+
+	/* VRR throttling compares against the hardware vblank counter. */
+	if (acrtc->dm_irq_params.active_planes)
+		acrtc->dm_irq_params.last_flip_vblank = amdgpu_get_vblank_counter_kms(crtc);
+
+	drm_crtc_send_vblank_event(crtc, acrtc->event);
+	acrtc->event = NULL;
+	drm_crtc_vblank_put(crtc);
+	acrtc->pflip_status = AMDGPU_FLIP_NONE;
+}
+
 void amdgpu_dm_crtc_handle_vblank(struct amdgpu_crtc *acrtc)
 {
 	struct drm_crtc *crtc = &acrtc->base;
@@ -467,9 +483,9 @@ EXPORT_IF_KUNIT(amdgpu_dm_crtc_duplicate_state);
 static void amdgpu_dm_crtc_destroy(struct drm_crtc *crtc)
 {
 	/*
-	 * amdgpu_dm_ism_fini() is intentionally called in amdgpu_dm_fini().
-	 * It must be called before dc_destroy() in amdgpu_dm_fini()
-	 * to avoid ISM accessing an invalid dc handle once dc is released.
+	 * ISM workers are intentionally quiesced by amdgpu_dm_ism_disable()
+	 * in amdgpu_dm_fini(). That must happen before dc_destroy() so ISM
+	 * cannot access an invalid dc handle once dc is released.
 	 */
 
 	drm_crtc_cleanup(crtc);
@@ -761,11 +777,13 @@ int amdgpu_dm_crtc_init(struct amdgpu_display_manager *dm,
 	if (!cursor_plane)
 		goto fail;
 
-	cursor_plane->type = DRM_PLANE_TYPE_CURSOR;
-	res = amdgpu_dm_plane_init(dm, cursor_plane, 0, NULL);
-
 	acrtc = kzalloc_obj(struct amdgpu_crtc);
 	if (!acrtc)
+		goto fail;
+
+	cursor_plane->type = DRM_PLANE_TYPE_CURSOR;
+	res = amdgpu_dm_plane_init(dm, cursor_plane, 0, NULL);
+	if (res)
 		goto fail;
 
 	res = drm_crtc_init_with_planes(
@@ -776,7 +794,7 @@ int amdgpu_dm_crtc_init(struct amdgpu_display_manager *dm,
 			&amdgpu_dm_crtc_funcs, NULL);
 
 	if (res)
-		goto fail;
+		goto fail_crtc_init;
 
 	amdgpu_dm_ism_init(&acrtc->ism, &default_ism_config);
 
@@ -816,6 +834,8 @@ int amdgpu_dm_crtc_init(struct amdgpu_display_manager *dm,
 #endif
 	return 0;
 
+fail_crtc_init:
+	drm_plane_cleanup(cursor_plane);
 fail:
 	kfree(acrtc);
 	kfree(cursor_plane);
